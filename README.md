@@ -7,7 +7,7 @@
 - The KV cache can stay in RAM too, if the model has sparse attention with an index.
 - At the start, the engine checks your GPU, RAM and model, and picks sizes that fit.
 
-Example: Mistral 5 Nano (57 GB) on an RX 9070 XT (16 GB) writes 55 tokens per second, with room for 262,144 tokens. Plain llama.cpp with default settings writes 30, with room for 4,096.
+Example: Mistral 5 Nano (53 GB) on an RX 9070 XT (16 GB) writes 55 tokens per second, or 64 with its draft head. It has room for up to 262,144 tokens, depending on your free RAM. Plain llama.cpp with default settings writes 30 and has room for 4,096.
 
 ## Build the image
 
@@ -34,6 +34,12 @@ MODEL_DIR=/path/to/models MODEL=model.gguf docker compose up -d
 ```
 
 The chat page is at http://localhost:8080. The engine uses your first GPU. For another one, add `GPU=1`.
+
+Some models have a draft head in a second file. It guesses the next token, which makes writing faster:
+
+```bash
+MODEL_DIR=/path/to/models MODEL=model.gguf DRAFT=draft-head.gguf docker compose up -d
+```
 
 ## Choose the engine
 
