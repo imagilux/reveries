@@ -29,9 +29,6 @@ static constexpr int64_t GiB = 1024ll*MiB;
 #define IO_INF(fmt, ...) LOG_INF("io-engine: " fmt "\n", __VA_ARGS__)
 #define IO_WRN(fmt, ...) LOG_WRN("io-engine: " fmt "\n", __VA_ARGS__)
 
-//
-// options
-//
 
 static std::string size_str(int64_t bytes) {
     return bytes >= 10*GiB || (bytes >= GiB && bytes % GiB == 0) ? string_format("%.1f GiB", (double) bytes/GiB) : string_format("%" PRId64 " MiB", bytes/MiB);
@@ -148,8 +145,42 @@ static const io_option io_options[] = {
         [](const common_params_io_engine & io) { return io.expert_heat; },
     },
     {
+        "cache-routing", "off|N%",
+        "while writing, an expert in the GPU cache is chosen over others that score up to N% higher. faster with a small cache, but the answers change (default: off)",
+        [](common_params_io_engine & io, const std::string & v) {
+            const std::string l = lower(v);
+            if (l == "off" || l == "0" || l == "0%") {
+                io.cache_routing = 0.0f;
+                return true;
+            }
+            char * end = nullptr;
+            const double n = std::strtod(l.c_str(), &end);
+            if (l.empty() || !std::isdigit((unsigned char) l[0]) || (*end != '\0' && strcmp(end, "%") != 0) || !(n > 0.0 && n <= 100.0)) {
+                return false;
+            }
+            io.cache_routing = (float) (n/100.0);
+            return true;
+        },
+        [](const common_params_io_engine & io) {
+            return io.cache_routing <= 0.0f ? std::string("off") : string_format("%g%%", 100.0*io.cache_routing);
+        },
+    },
+    {
+        "tune", "on|off",
+        "tries the choices that can be switched for a few seconds after loading, and keeps the fastest (default: on). off: lookup=auto takes gpu on NVIDIA, else cpu",
+        [](common_params_io_engine & io, const std::string & v) {
+            common_io_switch s;
+            if (!parse_switch(s, v) || s == COMMON_IO_AUTO) {
+                return false;
+            }
+            io.tune = s == COMMON_IO_ON;
+            return true;
+        },
+        [](const common_params_io_engine & io) { return std::string(io.tune ? "on" : "off"); },
+    },
+    {
         "lookup", "auto|cpu|gpu",
-        "who finds the experts in the GPU cache. prefetch-token needs cpu. auto: gpu on NVIDIA, else cpu",
+        "who finds the experts in the GPU cache. prefetch-token needs cpu. auto: the faster one (see tune)",
         [](common_params_io_engine & io, const std::string & v) {
             const std::string l = lower(v);
             if (l != "auto" && l != "cpu" && l != "gpu") {
@@ -159,7 +190,7 @@ static const io_option io_options[] = {
             return true;
         },
         [](const common_params_io_engine & io) {
-            return std::string(io.lookup_gpu == COMMON_IO_AUTO ? "auto" : io.lookup_gpu == COMMON_IO_ON ? "gpu" : "cpu");
+            return std::string(io.lookup_gpu == COMMON_IO_AUTO || io.lookup_both ? "auto" : io.lookup_gpu == COMMON_IO_ON ? "gpu" : "cpu");
         },
     },
 };
@@ -291,7 +322,8 @@ llama_io_engine_params common_io_engine_to_llama(const common_params_io_engine &
     res.kv_paging       = io.kv_paging       != COMMON_IO_OFF;
     res.prefetch_token  = io.prefetch_token  != COMMON_IO_OFF;
     res.prefetch_prompt = io.prefetch_prompt != COMMON_IO_OFF;
-    res.lookup_device   = io.lookup_gpu      == COMMON_IO_ON;
+    res.lookup_device   = io.lookup_both ? 2 : io.lookup_gpu == COMMON_IO_ON ? 1 : 0;
+    res.cache_routing   = io.cache_routing;
     res.prefetch_prompt_min = io.two_layers ? res.prefetch_prompt_min : 0;
     res.kv_pool         = io.kv_pool;
     res.expert_ram      = (size_t) std::max<int64_t>(io.expert_ram, 0);
@@ -299,9 +331,6 @@ llama_io_engine_params common_io_engine_to_llama(const common_params_io_engine &
     return res;
 }
 
-//
-// the decisions
-//
 
 namespace {
 
@@ -428,9 +457,10 @@ struct io_planner {
         const bool try_token = pc.two_queues || io.prefetch_token  == COMMON_IO_ON;
         s.prefetch_prompt = io.prefetch_prompt != COMMON_IO_OFF && try_ahead;
         s.two_layers      = s.prefetch_prompt;
-        // the lookup on the GPU leaves nothing to copy ahead
-        s.lookup_gpu      = io.lookup_gpu == COMMON_IO_ON || (io.lookup_gpu == COMMON_IO_AUTO && pc.gpu_lookup && io.prefetch_token != COMMON_IO_ON);
-        s.prefetch_token  = io.prefetch_token != COMMON_IO_OFF && !s.lookup_gpu && try_token;
+        // with tune, both lookups exist and the trial picks one
+        const bool both   = io.tune && io.lookup_gpu == COMMON_IO_AUTO && io.prefetch_token != COMMON_IO_OFF && try_token;
+        s.lookup_gpu      = io.lookup_gpu == COMMON_IO_ON || (io.lookup_gpu == COMMON_IO_AUTO && (both || (pc.gpu_lookup && io.prefetch_token != COMMON_IO_ON)));
+        s.prefetch_token  = io.prefetch_token != COMMON_IO_OFF && (!s.lookup_gpu || both) && try_token;
         if (!look(s, need)) {
             return false;
         }
@@ -462,7 +492,7 @@ struct io_planner {
             on = false;
         };
         part(s.kv_paging,       io.kv_paging,       "kv-paging",       need.why_kv_paging, plan.why_kv_paging);
-        part(s.prefetch_token,  io.prefetch_token,  "prefetch-token",  s.lookup_gpu ? "the GPU finds and copies the experts itself (lookup=gpu)" : !try_token ? one_queue : need.why_prefetch_token, plan.why_prefetch_token);
+        part(s.prefetch_token,  io.prefetch_token,  "prefetch-token",  s.lookup_gpu && !both ? "the GPU finds and copies the experts itself (lookup=gpu)" : !try_token ? one_queue : need.why_prefetch_token, plan.why_prefetch_token);
         part(s.prefetch_prompt, io.prefetch_prompt, "prefetch-prompt", !try_ahead ? one_queue : need.why_prefetch_prompt, plan.why_prefetch_prompt);
         return true;
     }
@@ -710,6 +740,10 @@ struct io_planner {
         if (model.n_expert == 0) {
             return idle("the model has no experts");
         }
+        // few large experts, a token takes many: a cache saves little
+        if (model.n_expert_used > 0 && 5*model.n_expert_used >= model.n_expert) {
+            return idle(string_format("each token uses %u of the %u experts of a layer, too many for a cache of the most used ones", model.n_expert_used, model.n_expert));
+        }
         if (!wish.placement && fits_whole()) {
             return idle("the whole model fits in the GPU memory");
         }
@@ -816,9 +850,6 @@ common_io_plan common_io_engine_decide(const common_io_wish & wish, const common
     return planner.run();
 }
 
-//
-// the plan for a real model
-//
 
 namespace {
 
@@ -866,6 +897,7 @@ void io_apply(common_params & params, const common_io_sizes & s, const common_io
     io.prefetch_prompt = s.prefetch_prompt ? COMMON_IO_ON : COMMON_IO_OFF;
     io.two_layers      = s.two_layers;
     io.lookup_gpu      = s.lookup_gpu      ? COMMON_IO_ON : COMMON_IO_OFF;
+    io.lookup_both     = s.lookup_gpu && s.prefetch_token;
     io.expert_ram      = s.expert_ram;
 }
 
@@ -1157,7 +1189,8 @@ void common_io_engine_plan(common_params & params) {
 
     common_io_model facts;
     const uint32_t n_streams = params.kv_unified ? 1 : std::max(params.n_parallel, 1);
-    facts.n_expert    = llama_model_n_expert(model);
+    facts.n_expert      = llama_model_n_expert(model);
+    facts.n_expert_used = llama_model_n_expert_used(model);
     facts.n_ctx_train = (uint32_t) std::min<uint64_t>((uint64_t) llama_model_n_ctx_train(model)*n_streams, UINT32_MAX);
     facts.n_ctx_min   = (uint32_t) std::min<uint64_t>((uint64_t) std::max(params.fit_params_min_ctx, 256)*n_streams, UINT32_MAX);
 
@@ -1340,10 +1373,160 @@ void common_io_engine_report(const common_params & params, const llama_context *
     } else {
         IO_INF("  %-16s %s", "expert-ram", params.load_mode == LLAMA_LOAD_MODE_MMAP ? "the system keeps in RAM what fits" : "all");
     }
-    line("prefetch-token",  info.prefetch_token,  "", io.why_prefetch_token, info.why_prefetch_token, io.must_prefetch_token);
+    std::string early;
+    if (info.n_layer_known > 0) {
+        early = string_format("%d layers know their experts before the attention", info.n_layer_known);
+    }
+    if (info.n_layer_guess > 0) {
+        early += string_format("%s%d layers guess them there", early.empty() ? "" : ", ", info.n_layer_guess);
+    }
+    line("prefetch-token",  info.prefetch_token,  early, io.why_prefetch_token, info.why_prefetch_token, io.must_prefetch_token);
     line("prefetch-prompt", info.prefetch_prompt, string_format("%s at a time, batches of %u tokens", io.two_layers ? "two layers" : "one layer", llama_n_ubatch(ctx)), io.why_prefetch_prompt, info.why_prefetch_prompt, io.must_prefetch_prompt);
     line("kv-paging",       info.kv_paging, string_format("room for %u tokens, %s of it in RAM", llama_n_ctx(ctx), size_str(kv_ram).c_str()), io.why_kv_paging, info.why_kv_paging, io.must_kv_paging);
-    IO_INF("  %-16s %s", "lookup", info.lookup_device ? "gpu" : "cpu");
+    IO_INF("  %-16s %s%s", "lookup", info.lookup_device ? "gpu" : "cpu", io.lookup_both && io.tune && params.warmup ? ", the trial after loading also tries the other" : "");
+    if (io.cache_routing > 0.0f) {
+        IO_WRN("  %-16s %g%%: the answers are not those of the model", "cache-routing", 100.0*io.cache_routing);
+    }
     IO_INF("same as: --io-engine %s --ctx-size %u --batch-size %u --ubatch-size %u --moe-cache-mib %zu --load-mode %s --cache-ram %d", common_io_engine_str(io).c_str(),
         llama_n_ctx(ctx), llama_n_batch(ctx), llama_n_ubatch(ctx), params.moe_cache_size/MiB, llama_load_mode_name(params.load_mode), params.cache_ram_mib);
+}
+
+// natural text for the trial
+static const char * tune_text =
+    "The old lighthouse keeper climbed the spiral stairs every evening, counting the steps as his father had taught him. "
+    "From the top he could see the fishing boats coming home, their lamps swinging over the dark water, and the long line "
+    "of the coast where the village lay. He wrote the weather in a thick notebook: the wind, the clouds, the height of the "
+    "waves, and the names of the boats that passed. In winter the storms came from the west and shook the glass of the "
+    "lantern room, but the light never went out. Children from the village sometimes visited him on Sundays. He showed "
+    "them how the great lens turned, how the oil was kept clean, and how a ship could find its way by counting the flashes. "
+    "Years later, when the light was made automatic, he kept climbing the stairs, because the sea still needed someone to watch it.";
+
+void common_io_engine_tune(common_params & params, llama_context * ctx) {
+    auto & io = params.io_engine;
+    if (!io.reveries || !io.idle.empty() || ctx == nullptr) {
+        return;
+    }
+    const llama_model * model = llama_get_model(ctx);
+    bool gpu_first = io.lookup_both && llama_model_n_devices(model) > 0;
+    for (int i = 0; i < llama_model_n_devices(model) && gpu_first; i++) {
+        gpu_first = std::string(ggml_backend_reg_name(ggml_backend_dev_backend_reg(llama_model_get_device(model, i)))) == "CUDA";
+    }
+
+    // the choices, the default first
+    struct choice {
+        bool gpu;
+        bool token;
+        std::string name;
+        std::vector<double> ms;
+    };
+    std::vector<choice> choices;
+    if (io.lookup_both) {
+        llama_set_io_engine_lookup_device(ctx, false);
+        const bool token = llama_get_io_engine_info(ctx).prefetch_token;
+        const choice cpu = { false, token, token ? "lookup=cpu,prefetch-token=on" : "lookup=cpu", {} };
+        const choice gpu = { true, false, "lookup=gpu", {} };
+        choices.push_back(gpu_first ? gpu : cpu);
+        choices.push_back(gpu_first ? cpu : gpu);
+        if (token && !io.must_prefetch_token) {
+            choices.push_back({ false, false, "lookup=cpu,prefetch-token=off", {} });
+        }
+    } else if (llama_get_io_engine_info(ctx).prefetch_token && !io.must_prefetch_token) {
+        const bool gpu = io.lookup_gpu == COMMON_IO_ON;
+        choices.push_back({ gpu, true,  "prefetch-token=on",  {} });
+        choices.push_back({ gpu, false, "prefetch-token=off", {} });
+    }
+    auto set = [&](const choice & c) {
+        if (io.lookup_both) {
+            llama_set_io_engine_lookup_device(ctx, c.gpu);
+        }
+        llama_set_io_engine_prefetch_token(ctx, c.token);
+    };
+    if (choices.empty()) {
+        return;
+    }
+    set(choices[0]);
+
+    std::string skip;
+    const std::vector<llama_token> tokens = common_tokenize(ctx, tune_text, true, false);
+    if (!io.tune) {
+        skip = "tune=off";
+    } else if (!params.warmup) {
+        skip = "--no-warmup";
+    } else if (choices.size() < 2 || llama_model_has_encoder(model) || tokens.size() < 64 || llama_n_ctx(ctx) < 512) {
+        skip = "not possible with this model";
+    }
+
+    // one token at a time, as while writing
+    llama_memory_t mem = llama_get_memory(ctx);
+    llama_pos pos = 0;
+    auto step = [&]() {
+        common_batch batch(ctx);
+        batch.add(tokens[pos % tokens.size()], pos, 0, true);
+        const int64_t t0 = ggml_time_us();
+        const int32_t ret = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        llama_synchronize(ctx);
+        pos++;
+        return ret == 0 ? (ggml_time_us() - t0)/1000.0 : -1.0;
+    };
+    auto median = [](std::vector<double> v) {
+        std::sort(v.begin(), v.end());
+        return v.empty() ? 0.0 : v[v.size()/2];
+    };
+
+    const int64_t t_start = ggml_time_us();
+    constexpr int n_warm = 12, n_round = 3, n_block = 8, n_drop = 2;
+    if (skip.empty()) {
+        llama_memory_clear(mem, true);
+        std::vector<double> warm;
+        for (int i = 0; i < n_warm && skip.empty(); i++) {
+            const double ms = step();
+            if (ms < 0.0) {
+                skip = "a decode failed";
+            }
+            warm.push_back(ms);
+        }
+        if (skip.empty() && median(warm) > 250.0) {
+            skip = string_format("a token takes %.0f ms", median(warm));
+        }
+        // in turns, so the cache filling up counts for all
+        for (int r = 0; r < n_round && skip.empty(); r++) {
+            for (auto & c : choices) {
+                set(c);
+                for (int i = 0; i < n_block && skip.empty(); i++) {
+                    const double ms = step();
+                    if (ms < 0.0) {
+                        skip = "a decode failed";
+                    } else if (i >= n_drop) {
+                        c.ms.push_back(ms);
+                    }
+                }
+            }
+        }
+        llama_memory_clear(mem, true);
+        llama_synchronize(ctx);
+        llama_perf_context_reset(ctx);
+    }
+
+    // the default stays, unless another one is clearly faster
+    size_t best = 0;
+    if (skip.empty()) {
+        std::string list;
+        for (size_t i = 0; i < choices.size(); i++) {
+            list += string_format("%s%s %.2f", i ? ", " : "", choices[i].name.c_str(), median(choices[i].ms));
+            if (median(choices[i].ms) < 0.98*median(choices[best].ms)) {
+                best = i;
+            }
+        }
+        IO_INF("tried for %.1f s, ms per token: %s", (ggml_time_us() - t_start)/1e6, list.c_str());
+    } else {
+        IO_INF("no trial (%s), %s is used", skip.c_str(), choices[0].name.c_str());
+    }
+    set(choices[best]);
+    if (skip.empty()) {
+        IO_INF("uses %s", choices[best].name.c_str());
+    }
+    if (io.lookup_both) {
+        io.lookup_gpu = choices[best].gpu ? COMMON_IO_ON : COMMON_IO_OFF;
+    }
+    io.prefetch_token = choices[best].token ? COMMON_IO_ON : COMMON_IO_OFF;
 }

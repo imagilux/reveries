@@ -30,6 +30,8 @@ struct common_params_io_engine {
 
     uint32_t    kv_pool    = 8192;
     int64_t     expert_ram = -1; // bytes, 0 = all the experts, -1 = auto
+    float       cache_routing = 0.0f; // 0.1 = 10%, 0 = off
+    bool        tune = true;          // try the choices that can be switched, keep the fastest
     std::string expert_heat;
 
     std::vector<std::string> warnings; // mistakes in the value, shown when the model is loaded
@@ -39,6 +41,7 @@ struct common_params_io_engine {
     bool no_draft   = false; // the draft model does not fit
     bool two_layers = true; // prefetch_prompt: whole layers ahead
     bool lowering = true; // sizes that are too large may be lowered
+    bool lookup_both = false; // the GPU and the CPU can look up, the trial chooses
     std::string idle;     // why there is nothing to move
     std::string why_kv_paging; // why these are off
     std::string why_prefetch_token;
@@ -65,9 +68,6 @@ std::string common_io_engine_help();
 
 llama_io_engine_params common_io_engine_to_llama(const common_params_io_engine & io);
 
-//
-// before loading: what runs, and the sizes
-//
 
 void common_io_engine_plan(common_params & params);
 
@@ -78,9 +78,9 @@ bool common_io_engine_retry_context(common_params & params, llama_context_params
 // lists what runs
 void common_io_engine_report(const common_params & params, const llama_context * ctx);
 
-//
-// the decisions, without a model or a device
-//
+// after the warm-up: tries the choices, keeps the fastest
+void common_io_engine_tune(common_params & params, llama_context * ctx);
+
 
 // what the PC has
 struct common_io_pc {
@@ -99,6 +99,7 @@ struct common_io_model {
     uint32_t n_expert    = 0;
     uint32_t n_ctx_train = 0; // of all the chats together
     uint32_t n_ctx_min   = 4096;
+    uint32_t n_expert_used = 0; // by each token in a layer, 0 = not known
 };
 
 // what can be chosen

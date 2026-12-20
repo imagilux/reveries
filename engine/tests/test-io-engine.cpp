@@ -36,7 +36,7 @@ static void test_options() {
         CHECK(!io.reveries && io.warnings.empty(), "genesis");
         CHECK(common_io_engine_str(io) == "genesis", "%s", common_io_engine_str(io).c_str());
         const auto p = common_io_engine_to_llama(io);
-        CHECK(!p.reveries && p.kv_paging == 0 && !p.prefetch_token && !p.prefetch_prompt && !p.lookup_device && p.expert_ram == 0, "genesis switches nothing on");
+        CHECK(!p.reveries && p.kv_paging == 0 && !p.prefetch_token && !p.prefetch_guess && !p.prefetch_prompt && !p.lookup_device && p.cache_routing == 0.0f && p.expert_ram == 0, "genesis switches nothing on");
     }
     {
         const auto io = common_io_engine_parse("reveries");
@@ -64,9 +64,19 @@ static void test_options() {
     // a switch without a value is on
     CHECK(common_io_engine_parse("reveries,kv-paging").kv_paging == COMMON_IO_ON, "kv-paging");
 
+    CHECK(common_io_engine_parse("reveries").cache_routing == 0.0f && common_io_engine_to_llama(common_io_engine_parse("reveries")).cache_routing == 0.0f, "cache-routing is off");
+    const std::pair<const char *, float> routings[] = { { "10%", 0.10f }, { "25", 0.25f }, { "2.5%", 0.025f }, { "100%", 1.0f }, { "off", 0.0f }, { "0%", 0.0f } };
+    for (const auto & [text, value] : routings) {
+        const auto io = common_io_engine_parse(std::string("reveries,cache-routing=") + text);
+        CHECK(io.warnings.empty() && std::fabs(io.cache_routing - value) < 1e-6f && std::fabs(common_io_engine_to_llama(io).cache_routing - value) < 1e-6f, "cache-routing=%s gives %g", text, io.cache_routing);
+        CHECK(common_io_engine_parse(common_io_engine_str(io)).cache_routing == io.cache_routing, "%s", common_io_engine_str(io).c_str());
+    }
+    CHECK(common_io_engine_str(common_io_engine_parse("reveries,cache-routing=10%")) == "reveries,cache-routing=10%", "cache-routing in the value");
+
     // mistakes give a warning, the default stays
     for (const char * bad : { "kv-paging=maybe", "kv-paging=2", "kv-paging=", "kv-pool=-1", "kv-pool=many", "kv-pool=99999", "kv-pool=", "expert-ram=0", "expert-ram=lots", "expert-ram=-5G", "expert-ram=32X", "expert-ram=", "expert-ram=nan",
-            "expert-heat=", "lookup=tpu", "prefetch-token=ja", "kv-pageing=on", "expert-ram", "expert-heat", "=on", "=" }) {
+            "expert-heat=", "lookup=tpu", "prefetch-token=ja", "kv-pageing=on", "expert-ram", "expert-heat", "=on", "=",
+            "cache-routing", "cache-routing=", "cache-routing=-5%", "cache-routing=150%", "cache-routing=lots", "cache-routing=10x", "cache-routing=on" }) {
         const auto io = common_io_engine_parse(std::string("reveries,") + bad);
         std::string name = bad;
         name = name.substr(0, name.find('='));
@@ -87,6 +97,7 @@ static void test_options() {
         CHECK(thrown, "'%s' is no engine", bad);
     }
     CHECK(common_io_engine_help().find("kv-paging=auto|on|off") != std::string::npos, "help");
+    CHECK(common_io_engine_help().find("cache-routing=off|N%") != std::string::npos, "help of cache-routing");
 }
 
 // a model and what it takes
@@ -298,6 +309,24 @@ static void test_known() {
     }
 }
 
+static void test_pseudo_moe() {
+    const fake_model mixtral = { "mixtral", { 8, 32768, 4096, 2 }, 2000*MiB, 86000*MiB, 10750*MiB, 128.0, 0, 0, false, false, 22000*MiB };
+    common_io_pc pc;
+    pc.gpus = { 16092*MiB };
+    pc.ram  = 58*GiB;
+    fake f { mixtral, pc };
+    common_io_wish open;
+    const auto plan = decide(open, pc, f);
+    CHECK(plan.idle.find("2 of the 8 experts") != std::string::npos, "%s", plan.idle.c_str());
+
+    // 8 of 64 is a real MoE
+    fake_model olmoe = mixtral;
+    olmoe.facts.n_expert = 64;
+    olmoe.facts.n_expert_used = 8;
+    fake g { olmoe, pc };
+    CHECK(decide(open, pc, g).idle.find("experts of a layer") == std::string::npos, "8 of 64");
+}
+
 static void test_random(size_t n) {
     std::mt19937 rng(1234);
     auto pick = [&](const auto & values) { return values[rng() % (sizeof(values)/sizeof(values[0]))]; };
@@ -363,6 +392,7 @@ static void test_random(size_t n) {
 int main() {
     test_options();
     test_known();
+    test_pseudo_moe();
     test_random(200000);
     if (n_failed > 0) {
         printf("%d checks failed\n", n_failed);
