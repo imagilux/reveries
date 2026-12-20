@@ -1,0 +1,373 @@
+// options and plan of --io-engine, without a model or a GPU
+
+#include "io-engine.h"
+
+#include <algorithm>
+#include <cinttypes>
+#include <cmath>
+#include <cstdio>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+static int n_failed = 0;
+
+#define CHECK(cond, ...) do { if (!(cond)) { n_failed++; printf("FAIL %s:%d: %s | ", __FILE__, __LINE__, #cond); printf(__VA_ARGS__); printf("\n"); } } while (0)
+
+static constexpr int64_t MiB = 1024ll*1024;
+static constexpr int64_t GiB = 1024ll*MiB;
+
+static bool mentions(const std::vector<std::string> & texts, const std::string & what) {
+    return std::any_of(texts.begin(), texts.end(), [&](const std::string & t) { return t.find(what) != std::string::npos; });
+}
+
+static std::string join(const std::vector<std::string> & texts) {
+    std::string res;
+    for (const auto & t : texts) {
+        res += "[" + t + "] ";
+    }
+    return res;
+}
+
+static void test_options() {
+    {
+        const auto io = common_io_engine_parse("genesis");
+        CHECK(!io.reveries && io.warnings.empty(), "genesis");
+        CHECK(common_io_engine_str(io) == "genesis", "%s", common_io_engine_str(io).c_str());
+        const auto p = common_io_engine_to_llama(io);
+        CHECK(!p.reveries && p.kv_paging == 0 && !p.prefetch_token && !p.prefetch_prompt && !p.lookup_device && p.expert_ram == 0, "genesis switches nothing on");
+    }
+    {
+        const auto io = common_io_engine_parse("reveries");
+        CHECK(io.reveries && io.warnings.empty() && io.kv_paging == COMMON_IO_AUTO && io.expert_ram == -1 && io.kv_pool == 8192, "reveries");
+        CHECK(common_io_engine_str(io) == "reveries", "%s", common_io_engine_str(io).c_str());
+    }
+    {
+        // spaces and line breaks, e.g. from a folded yaml text
+        const auto io = common_io_engine_parse(" Reveries ,\n  kv-paging=on, prefetch_token=off ,prefetch-prompt=true,kv-pool=4096, expert-ram=32G,expert-heat=/state/uses,lookup=cpu,");
+        CHECK(io.reveries && io.warnings.empty(), "%s", join(io.warnings).c_str());
+        CHECK(io.kv_paging == COMMON_IO_ON && io.prefetch_token == COMMON_IO_OFF && io.prefetch_prompt == COMMON_IO_ON && io.lookup_gpu == COMMON_IO_OFF, "switches");
+        CHECK(io.kv_pool == 4096 && io.expert_ram == 32*GiB && io.expert_heat == "/state/uses", "values");
+        const auto again = common_io_engine_parse(common_io_engine_str(io));
+        CHECK(common_io_engine_str(again) == common_io_engine_str(io), "%s", common_io_engine_str(io).c_str());
+        const auto p = common_io_engine_to_llama(io);
+        CHECK(p.reveries && p.kv_paging == 1 && !p.prefetch_token && p.prefetch_prompt && p.kv_pool == 4096 && p.expert_ram == (size_t) (32*GiB) && std::string(p.expert_heat) == "/state/uses", "params");
+    }
+    const std::pair<const char *, int64_t> sizes[] = {
+        { "auto", -1 }, { "all", 0 }, { "32G", 32*GiB }, { "32GiB", 32*GiB }, { "32 gb", 32*GiB }, { "1.5g", 3*GiB/2 }, { "32768", 32*GiB }, { "512M", 512*MiB }, { "1T", 1024*GiB },
+    };
+    for (const auto & [text, bytes] : sizes) {
+        const auto io = common_io_engine_parse(std::string("reveries,expert-ram=") + text);
+        CHECK(io.warnings.empty() && io.expert_ram == bytes, "expert-ram=%s gives %" PRId64 " %s", text, io.expert_ram, join(io.warnings).c_str());
+    }
+    // a switch without a value is on
+    CHECK(common_io_engine_parse("reveries,kv-paging").kv_paging == COMMON_IO_ON, "kv-paging");
+
+    // mistakes give a warning, the default stays
+    for (const char * bad : { "kv-paging=maybe", "kv-paging=2", "kv-paging=", "kv-pool=-1", "kv-pool=many", "kv-pool=99999", "kv-pool=", "expert-ram=0", "expert-ram=lots", "expert-ram=-5G", "expert-ram=32X", "expert-ram=", "expert-ram=nan",
+            "expert-heat=", "lookup=tpu", "prefetch-token=ja", "kv-pageing=on", "expert-ram", "expert-heat", "=on", "=" }) {
+        const auto io = common_io_engine_parse(std::string("reveries,") + bad);
+        std::string name = bad;
+        name = name.substr(0, name.find('='));
+        CHECK(io.reveries && io.warnings.size() == 1 && mentions(io.warnings, name), "%s: %s", bad, join(io.warnings).c_str());
+        CHECK(common_io_engine_str(io) == "reveries", "%s: %s", bad, common_io_engine_str(io).c_str());
+    }
+    {
+        const auto io = common_io_engine_parse("genesis,kv-paging=on");
+        CHECK(!io.reveries && mentions(io.warnings, "kv-paging=on"), "%s", join(io.warnings).c_str());
+    }
+    for (const char * bad : { "", ",", "revery", "on", "kv-paging=on", "reveries kv-paging=on" }) {
+        bool thrown = false;
+        try {
+            common_io_engine_parse(bad);
+        } catch (const std::invalid_argument &) {
+            thrown = true;
+        }
+        CHECK(thrown, "'%s' is no engine", bad);
+    }
+    CHECK(common_io_engine_help().find("kv-paging=auto|on|off") != std::string::npos, "help");
+}
+
+// a model and what it takes
+struct fake_model {
+    const char * name;
+    common_io_model facts;
+    int64_t base;        // GPU memory for the other weights
+    int64_t experts;
+    int64_t layer;       // the experts of a layer
+    double  kv_gpu;      // bytes per token of context on the GPU without paging
+    double  kv_index;    // and with paging
+    double  kv_ram;
+    bool    paging;      // has an index
+    bool    early;       // selects its experts early
+    int64_t step_min;    // RAM for the experts of one step
+    int64_t draft = 1200*MiB; // a draft model with its context
+};
+
+static const fake_model models[] = {
+    { "nano",  { 512, 1048576, 4096 },  5300*MiB, 45696*MiB, 1632*MiB, 11.7*1024, 2.3*1024, 9.0*1024, true,  true,  1150*MiB },
+    { "qwen",  { 256, 262144,  4096 },  5600*MiB, 17300*MiB,  440*MiB, 21.0*1024, 3.0*1024, 18.*1024, true,  false,  500*MiB },
+    { "other", { 64,  131072,  4096 },  3500*MiB, 12000*MiB,  300*MiB, 30.0*1024, 0,        0,        false, false,  600*MiB },
+    { "huge",  { 384, 163840,  4096 }, 24000*MiB, 380*GiB,   6400*MiB, 60.0*1024, 0,        0,        false, false, 4000*MiB },
+    { "dense", { 0,   131072,  4096 },  8000*MiB, 0,          0,       50.0*1024, 0,        0,        false, false,  0 },
+};
+
+struct fake {
+    const fake_model   & m;
+    const common_io_pc & pc;
+    bool can_prefetch = true; // the GPU backend has the operations
+    bool has_draft    = false;
+    int  n_measured   = 0;
+
+    bool measure(const common_io_sizes & s, common_io_need & need) {
+        n_measured++;
+        need = {};
+        const bool paged = s.kv_paging && m.paging && can_prefetch;
+        need.why_kv_paging       = s.kv_paging && !paged ? "no index" : "";
+        need.why_prefetch_token  = s.prefetch_token  && !(m.early && can_prefetch) ? "late" : "";
+        need.why_prefetch_prompt = s.prefetch_prompt && (!can_prefetch || (!s.two_layers && !m.early)) ? "no operation" : "";
+        need.why_lookup_gpu      = s.lookup_gpu && !pc.gpu_lookup ? "only NVIDIA" : "";
+        const size_t n = pc.gpus.size();
+        need.gpus.resize(n);
+        const bool ram = s.experts_ram || n == 0;
+        int64_t sum = 0;
+        for (const int64_t g : pc.gpus) {
+            sum += g;
+        }
+        // a large batch copies one or two layers
+        const int64_t layers  = ram ? m.layer*(s.prefetch_prompt && s.two_layers && need.why_prefetch_prompt.empty() && s.cache > 0 && s.n_ubatch >= 2048 ? 2 : 1) : 0;
+        const int64_t compute = layers + (int64_t) s.n_ubatch*300*1024 + (paged ? 0 : (int64_t) s.n_ubatch*s.n_ctx*2);
+        // the layers are split by the free memory
+        double rest = 0.0;
+        for (size_t i = 0; i < n; i++) {
+            auto & g = need.gpus[i];
+            const double part = (double) pc.gpus[i]/sum;
+            g.model   = (int64_t) (part*(m.base + (ram ? 0 : m.experts) + (has_draft && s.draft ? m.draft : 0)));
+            g.context = (int64_t) (part*(paged ? m.kv_index : m.kv_gpu)*s.n_ctx) + 100*MiB;
+            g.compute = compute;
+            g.lent    = ram && s.cache > 0 && pc.two_queues && s.n_ubatch > 32 ? compute*9/10 : 0;
+            rest += (double) std::max<int64_t>(pc.gpus[i] - g.model - g.context, 1);
+        }
+        for (size_t i = 0; i < n; i++) {
+            auto & g = need.gpus[i];
+            g.cache = (int64_t) ((double) s.cache*std::max<int64_t>(pc.gpus[i] - g.model - g.context, 1)/rest);
+        }
+        need.experts        = ram ? m.experts : 0;
+        need.ram_context    = paged ? (int64_t) (m.kv_ram*s.n_ctx) : 0;
+        need.ram_compute    = 150*MiB;
+        need.expert_ram_min = m.step_min;
+        return true;
+    }
+};
+
+static common_io_plan decide(const common_io_wish & wish, const common_io_pc & pc, fake & f) {
+    return common_io_engine_decide(wish, pc, f.m.facts, [&](const common_io_sizes & s, common_io_need & n) { return f.measure(s, n); });
+}
+
+// the plan fits, and each change has a warning
+static void check_plan(const common_io_wish & wish, const common_io_pc & pc, fake & f, const std::string & what) {
+    const common_io_plan plan = decide(wish, pc, f);
+    const auto & s = plan.sizes;
+    const std::string info = what + ": ctx " + std::to_string(s.n_ctx) + ", ubatch " + std::to_string(s.n_ubatch) + ", cache " + std::to_string(s.cache/MiB) + " MiB, expert RAM " + std::to_string(s.expert_ram/MiB) +
+        ", paging " + std::to_string(s.kv_paging) + ", prompt " + std::to_string(s.prefetch_prompt) + ", idle '" + plan.idle + "' " + join(plan.warnings);
+
+    CHECK(f.n_measured <= 60, "%d measurements, %s", f.n_measured, info.c_str());
+    if (!plan.idle.empty()) {
+        CHECK(!s.kv_paging && !s.prefetch_token && !s.prefetch_prompt && !s.lookup_gpu && s.expert_ram == 0, "%s", info.c_str());
+        CHECK(wish.cache == 0 || s.cache == wish.cache || mentions(plan.warnings, "--moe-cache-mib") || plan.reset, "%s", info.c_str());
+        CHECK(!plan.reset || !plan.warnings.empty(), "%s", info.c_str());
+        return;
+    }
+
+    common_io_need need;
+    f.measure(s, need);
+    CHECK(need.why_kv_paging.empty() && need.why_prefetch_token.empty() && need.why_prefetch_prompt.empty() && need.why_lookup_gpu.empty(), "%s", info.c_str());
+    if (!wish.no_lowering) {
+        for (size_t i = 0; i < pc.gpus.size(); i++) {
+            CHECK(need.gpus[i].total() <= pc.gpus[i] - 600*MiB, "GPU %zu: %" PRId64 " of %" PRId64 " MiB, %s", i, need.gpus[i].total()/MiB, pc.gpus[i]/MiB, info.c_str());
+        }
+        if (pc.ram > 0) {
+            // what cannot be given back
+            const int64_t pinned = s.expert_ram > 0 ? std::min(s.expert_ram, need.experts*51/50) : s.mapped ? 0 : need.experts;
+            CHECK(pc.pinned_max == 0 || pinned == 0 || pinned + need.ram_context + need.ram_compute <= pc.pinned_max + need.experts/50, "pinned: %" PRId64 " of %" PRId64 " MiB, %s", pinned/MiB, pc.pinned_max/MiB, info.c_str());
+            CHECK(pinned + need.ram_context + need.ram_compute + (s.prompt_ram > 512*MiB ? s.prompt_ram : 0) <= pc.ram || (pinned == 0 && pc.ram < 4*GiB), "RAM: %" PRId64 " of %" PRId64 " MiB, %s",
+                (pinned + need.ram_context + need.ram_compute + s.prompt_ram)/MiB, pc.ram/MiB, info.c_str());
+        }
+    }
+    CHECK(s.cache >= std::min(wish.cache > 0 ? wish.cache : GiB, 200*MiB) && s.n_ctx > 0 && s.n_ubatch > 0, "%s", info.c_str());
+    CHECK(s.expert_ram == 0 || s.mapped, "%s", info.c_str());
+    CHECK(s.expert_ram == 0 || s.expert_ram >= need.expert_ram_min, "%s", info.c_str());
+    CHECK(!s.prefetch_prompt || !s.mapped || s.expert_ram > 0, "%s", info.c_str());
+    CHECK(pc.pinned || wish.load_mode || wish.io.expert_ram >= 0 || (s.mapped && s.expert_ram == 0), "%s", info.c_str());
+
+    CHECK(wish.n_ctx    == 0 || s.n_ctx    == wish.n_ctx    || mentions(plan.warnings, "--ctx-size"),      "%s", info.c_str());
+    CHECK(wish.n_ubatch == 0 || s.n_ubatch == wish.n_ubatch || mentions(plan.warnings, "--ubatch-size"),   "%s", info.c_str());
+    CHECK(wish.cache    == 0 || s.cache    == wish.cache    || mentions(plan.warnings, "--moe-cache-mib"), "%s", info.c_str());
+    CHECK(wish.n_ctx    == 0 || s.n_ctx    <= wish.n_ctx,    "%s", info.c_str());
+    CHECK(wish.cache    == 0 || s.cache    <= wish.cache,    "%s", info.c_str());
+    CHECK(!wish.load_mode || s.mapped == wish.mapped || mentions(plan.warnings, "--load-mode"), "%s", info.c_str());
+    CHECK(!wish.prompt_ram_given || s.prompt_ram == wish.prompt_ram || mentions(plan.warnings, "--cache-ram"), "%s", info.c_str());
+    const std::tuple<common_io_switch, bool, const char *> switches[] = {
+        { wish.io.kv_paging, s.kv_paging, "kv-paging" }, { wish.io.prefetch_token, s.prefetch_token, "prefetch-token" }, { wish.io.prefetch_prompt, s.prefetch_prompt, "prefetch-prompt" }, { wish.io.lookup_gpu, s.lookup_gpu, "lookup" },
+    };
+    for (const auto & [asked, on, name] : switches) {
+        CHECK(asked != COMMON_IO_OFF || !on, "%s is on, %s", name, info.c_str());
+        CHECK(asked != COMMON_IO_ON  ||  on || mentions(plan.warnings, name), "%s, %s", name, info.c_str());
+    }
+    CHECK(!wish.draft || s.draft || mentions(plan.warnings, "draft model"), "%s", info.c_str());
+    // nothing given: nothing to warn about
+    if (s.draft && wish.n_ctx == 0 && wish.n_ubatch == 0 && wish.cache == 0 && !wish.load_mode && !wish.prompt_ram_given && wish.io.kv_paging != COMMON_IO_ON && wish.io.prefetch_token != COMMON_IO_ON &&
+            wish.io.prefetch_prompt != COMMON_IO_ON && wish.io.lookup_gpu != COMMON_IO_ON && wish.io.expert_ram < 0) {
+        CHECK(plan.warnings.empty(), "%s", info.c_str());
+    }
+}
+
+static void test_known() {
+    common_io_wish open;
+    open.prompt_ram = 8*GiB;
+    const fake_model & nano = models[0];
+    {
+        // a PC like the one it was made on
+        common_io_pc pc;
+        pc.gpus = { 16092*MiB };
+        pc.ram  = 58*GiB;
+        fake f { nano, pc };
+        const auto plan = decide(open, pc, f);
+        CHECK(plan.idle.empty() && plan.sizes.kv_paging && plan.sizes.prefetch_token && plan.sizes.prefetch_prompt && plan.sizes.two_layers && !plan.sizes.mapped && plan.sizes.expert_ram == 0, "%s", join(plan.warnings).c_str());
+        CHECK(plan.sizes.n_ctx >= 262144 && plan.sizes.n_ubatch == 4096 && plan.sizes.cache > GiB, "ctx %u, ubatch %u, cache %" PRId64, plan.sizes.n_ctx, plan.sizes.n_ubatch, plan.sizes.cache/MiB);
+        CHECK(plan.sizes.prompt_ram < 8*GiB, "%" PRId64, plan.sizes.prompt_ram/MiB);
+
+        // a size that is given comes before one that is not
+        common_io_wish w = open;
+        w.cache = 7500*MiB;
+        w.n_ctx = 262144;
+        const auto small_batch = decide(w, pc, f);
+        CHECK(small_batch.sizes.cache == 7500*MiB && small_batch.sizes.n_ubatch < 4096 && small_batch.warnings.empty(), "ubatch %u, %s", small_batch.sizes.n_ubatch, join(small_batch.warnings).c_str());
+        w.cache    = 8000*MiB;
+        w.n_ubatch = 4096;
+        const auto large = decide(w, pc, f);
+        CHECK(large.sizes.cache < 8000*MiB && large.sizes.n_ctx == 262144 && large.warnings.size() == 1 && mentions(large.warnings, "--moe-cache-mib 8000"), "%s", join(large.warnings).c_str());
+
+        // the given context comes first
+        w = open;
+        w.n_ctx = 262144;
+        w.io.kv_paging = COMMON_IO_OFF;
+        const auto unpaged = decide(w, pc, f);
+        CHECK(!unpaged.sizes.kv_paging && unpaged.sizes.n_ctx == 262144 && unpaged.sizes.n_ubatch < 4096, "ctx %u, ubatch %u, %s", unpaged.sizes.n_ctx, unpaged.sizes.n_ubatch, join(unpaged.warnings).c_str());
+
+        w.no_lowering = true;
+        w.cache = 8000*MiB;
+        const auto fixed = decide(w, pc, f);
+        CHECK(fixed.sizes.cache == 8000*MiB && fixed.sizes.n_ctx == 262144 && mentions(fixed.warnings, "--fit off"), "%s", join(fixed.warnings).c_str());
+    }
+    {
+        // not enough RAM for all the experts
+        common_io_pc pc;
+        pc.gpus = { 16092*MiB };
+        pc.ram  = 30*GiB;
+        fake f { nano, pc };
+        const auto plan = decide(open, pc, f);
+        CHECK(plan.sizes.mapped && plan.sizes.expert_ram > 20*GiB && plan.sizes.expert_ram < 27*GiB && plan.sizes.prefetch_prompt && plan.warnings.empty(), "%" PRId64 " %s", plan.sizes.expert_ram/MiB, join(plan.warnings).c_str());
+        pc.drive = false;
+        const auto no_drive = decide(open, pc, f);
+        CHECK(no_drive.sizes.mapped && no_drive.sizes.expert_ram == 0 && !no_drive.sizes.prefetch_prompt, "%s", join(no_drive.warnings).c_str());
+
+        common_io_wish w = open;
+        w.io.expert_ram = 512*MiB;
+        pc.drive = true;
+        const auto small = decide(w, pc, f);
+        CHECK(small.sizes.expert_ram == nano.step_min && mentions(small.warnings, "expert-ram=512 MiB is too small"), "%" PRId64 " %s", small.sizes.expert_ram/MiB, join(small.warnings).c_str());
+    }
+    {
+        // everything fits on the GPU
+        common_io_pc pc;
+        pc.gpus = { 80*GiB };
+        pc.ram  = 58*GiB;
+        fake f { nano, pc };
+        CHECK(mentions({ decide(open, pc, f).idle }, "whole model"), "idle");
+    }
+    {
+        common_io_pc pc;
+        pc.ram = 58*GiB;
+        fake f { nano, pc };
+        common_io_wish w = open;
+        w.cache = GiB;
+        const auto plan = decide(w, pc, f);
+        CHECK(mentions({ plan.idle }, "no GPU") && plan.sizes.cache == 0 && mentions(plan.warnings, "--moe-cache-mib"), "%s", join(plan.warnings).c_str());
+    }
+}
+
+static void test_random(size_t n) {
+    std::mt19937 rng(1234);
+    auto pick = [&](const auto & values) { return values[rng() % (sizeof(values)/sizeof(values[0]))]; };
+    const int64_t  gpus[]    = { 0, 2, 4, 6, 8, 11, 12, 16, 20, 24, 32, 48, 96 };
+    const int64_t  rams[]    = { 0, 2, 7, 14, 30, 45, 52, 60, 90, 124, 250, 500 };
+    const uint32_t ctxs[]    = { 0, 0, 0, 512, 4096, 16384, 65536, 131072, 262144, 1048576 };
+    const uint32_t ubs[]     = { 0, 0, 0, 32, 512, 1024, 2048, 4096, 8192 };
+    const int64_t  caches[]  = { 0, 0, 0, 100, 512, 1500, 3000, 8000, 30000 };
+    const int64_t  experts[] = { -1, -1, -1, 0, 100*MiB, 2*GiB, 16*GiB, 32*GiB, 900*GiB };
+    const common_io_switch switches[] = { COMMON_IO_AUTO, COMMON_IO_AUTO, COMMON_IO_ON, COMMON_IO_OFF };
+    for (size_t i = 0; i < n; i++) {
+        common_io_pc pc;
+        const int n_gpu = rng() % 8 == 0 ? 2 : 1;
+        for (int g = 0; g < n_gpu; g++) {
+            if (const int64_t size = pick(gpus); size > 0) {
+                pc.gpus.push_back(size*GiB - rng() % GiB);
+                pc.margins.push_back(GiB);
+            }
+        }
+        pc.ram            = pick(rams)*GiB;
+        pc.gpu_shares_ram = rng() % 16 == 0;
+        pc.gpu_lookup     = rng() % 4 == 0;
+        pc.pinned         = rng() % 8 != 0;
+        pc.two_queues     = rng() % 8 != 0;
+        pc.pinned_max     = pc.pinned ? 0 : std::max<int64_t>(pc.ram/2 - 2*GiB, 1);
+        pc.drive          = pc.gpus.size() == 1 && rng() % 8 != 0;
+
+        common_io_wish w;
+        w.n_ctx       = pick(ctxs);
+        w.n_ubatch    = pick(ubs);
+        w.n_batch     = rng() % 8 == 0 ? std::max(w.n_ubatch, 2048u) : 0;
+        w.cache       = pick(caches)*MiB;
+        w.placement   = rng() % 2 == 0;
+        w.load_mode   = rng() % 2 == 0;
+        w.mapped      = w.load_mode && rng() % 2 == 0;
+        w.no_lowering = rng() % 10 == 0;
+        w.prompt_ram_given = rng() % 4 == 0;
+        w.prompt_ram  = w.prompt_ram_given ? (int64_t) (rng() % 40)*512*MiB : 8*GiB;
+        w.io.reveries        = true;
+        w.io.kv_paging       = pick(switches);
+        w.io.prefetch_token  = pick(switches);
+        w.io.prefetch_prompt = pick(switches);
+        w.io.lookup_gpu      = pick(switches);
+        w.io.expert_ram      = pick(experts);
+
+        fake_model m = pick(models);
+        fake f { m, pc };
+        f.can_prefetch = rng() % 8 != 0;
+        f.has_draft    = rng() % 2 == 0;
+        w.draft        = f.has_draft;
+        std::string what = std::string(m.name) + " #" + std::to_string(i) + ", GPUs";
+        for (const int64_t g : pc.gpus) {
+            what += " " + std::to_string(g/MiB);
+        }
+        what += ", RAM " + std::to_string(pc.ram/MiB) + ", asked: ctx " + std::to_string(w.n_ctx) + " ubatch " + std::to_string(w.n_ubatch) + " cache " + std::to_string(w.cache/MiB) + " " + common_io_engine_str(w.io);
+        check_plan(w, pc, f, what);
+        if (n_failed > 20) {
+            return;
+        }
+    }
+}
+
+int main() {
+    test_options();
+    test_known();
+    test_random(200000);
+    if (n_failed > 0) {
+        printf("%d checks failed\n", n_failed);
+        return 1;
+    }
+    printf("all checks passed\n");
+    return 0;
+}

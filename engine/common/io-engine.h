@@ -1,0 +1,183 @@
+#pragma once
+
+// --io-engine genesis|reveries
+
+#include "llama.h"
+
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+struct common_params;
+struct common_io_engine_state;
+
+enum common_io_switch {
+    COMMON_IO_AUTO, // on if it is possible and useful here
+    COMMON_IO_ON,   // the same, with a warning if it is not possible
+    COMMON_IO_OFF,
+};
+
+// the value of --io-engine
+struct common_params_io_engine {
+    bool reveries = false;
+
+    common_io_switch kv_paging       = COMMON_IO_AUTO;
+    common_io_switch prefetch_token  = COMMON_IO_AUTO;
+    common_io_switch prefetch_prompt = COMMON_IO_AUTO;
+    common_io_switch lookup_gpu      = COMMON_IO_AUTO;
+
+    uint32_t    kv_pool    = 8192;
+    int64_t     expert_ram = -1; // bytes, 0 = all the experts, -1 = auto
+    std::string expert_heat;
+
+    std::vector<std::string> warnings; // mistakes in the value, shown when the model is loaded
+
+    // what the plan chose
+    bool planned  = false;
+    bool no_draft   = false; // the draft model does not fit
+    bool two_layers = true; // prefetch_prompt: whole layers ahead
+    bool lowering = true; // sizes that are too large may be lowered
+    std::string idle;     // why there is nothing to move
+    std::string why_kv_paging; // why these are off
+    std::string why_prefetch_token;
+    std::string why_prefetch_prompt;
+    bool must_kv_paging       = false; // the user asked for these with =on
+    bool must_prefetch_token  = false;
+    bool must_prefetch_prompt = false;
+
+    std::shared_ptr<common_io_engine_state> state; // what the plan started from, to make it again
+    int n_retry = 0;
+};
+
+// throws if the engine is unknown, else it only warns
+common_params_io_engine common_io_engine_parse(const std::string & value);
+
+// settings of ROCm, before it is loaded
+void common_io_engine_early(int argc, char ** argv);
+
+// the value that gives these options
+std::string common_io_engine_str(const common_params_io_engine & io);
+
+// the text for --help
+std::string common_io_engine_help();
+
+llama_io_engine_params common_io_engine_to_llama(const common_params_io_engine & io);
+
+//
+// before loading: what runs, and the sizes
+//
+
+void common_io_engine_plan(common_params & params);
+
+// asks for less memory, false if nothing is left to lower
+bool common_io_engine_retry_model  (common_params & params);
+bool common_io_engine_retry_context(common_params & params, llama_context_params & cparams);
+
+// lists what runs
+void common_io_engine_report(const common_params & params, const llama_context * ctx);
+
+//
+// the decisions, without a model or a device
+//
+
+// what the PC has
+struct common_io_pc {
+    std::vector<int64_t> gpus;    // free bytes of each GPU that the model uses
+    std::vector<int64_t> margins; // bytes to leave free there, see --fit-target
+    bool    gpu_shares_ram = false; // an integrated GPU
+    bool    gpu_lookup     = false; // the GPUs look up experts faster than the CPU
+    int64_t ram            = 0;     // bytes available, 0 = unknown
+    bool    two_queues     = true;  // the GPUs copy and compute at the same time
+    bool    pinned         = true;  // the GPUs can copy from pinned RAM on their own
+    int64_t pinned_max     = 0;     // bytes of RAM that the GPU driver can pin, 0 = no limit
+    bool    drive          = true;  // experts can be read from the model file when they are needed
+};
+
+struct common_io_model {
+    uint32_t n_expert    = 0;
+    uint32_t n_ctx_train = 0; // of all the chats together
+    uint32_t n_ctx_min   = 4096;
+};
+
+// what can be chosen
+struct common_io_sizes {
+    uint32_t n_ctx    = 0;
+    uint32_t n_ubatch = 0;
+    int64_t  cache    = 0;        // bytes on the GPUs for the most used experts
+    bool     experts_ram = false; // the experts are in RAM and not on the GPUs
+    bool     draft       = true;  // with the draft model or the draft head, if there is any
+
+    bool kv_paging       = false;
+    bool prefetch_token  = false;
+    bool prefetch_prompt = false;
+    bool two_layers      = false; // whole layers ahead, with memory for two of them
+    bool lookup_gpu      = false;
+
+    bool    mapped     = false; // the model file is mapped
+    bool    direct_io  = false; // no second copy of the file in the page cache
+    int64_t expert_ram = 0;     // mapped: pinned bytes for the experts, 0 = none
+    int64_t prompt_ram = 0;     // bytes for the prompts that the server keeps
+};
+
+// what the user gave, 0 or false if it is open
+struct common_io_wish {
+    uint32_t n_ctx       = 0;
+    uint32_t n_batch     = 0;
+    uint32_t n_ubatch    = 0;
+    int64_t  cache       = 0;
+    bool     placement   = false; // where the weights go
+    bool     load_mode   = false;
+    bool     mapped      = false; // load_mode: the model file is mapped
+    bool     no_lowering = false; // --fit off
+    bool     draft       = false; // there is a draft model or a draft head
+    int64_t  prompt_ram       = 0;
+    bool     prompt_ram_given = false; // and not the default
+
+    common_params_io_engine io;
+};
+
+// the memory that some sizes need
+struct common_io_need {
+    struct gpu {
+        int64_t main    = 0; // the part of model without a draft model
+        int64_t model   = 0;
+        int64_t context = 0; // without the cache
+        int64_t compute = 0;
+        int64_t cache   = 0;
+        int64_t lent    = 0; // part of compute that holds experts while writing
+        int64_t total() const { return model + context + compute + cache; }
+    };
+    std::vector<gpu> gpus;
+    int64_t experts     = 0; // the experts in RAM that a cache can serve
+    int64_t ram_weights = 0; // the rest of the weights in RAM
+    int64_t ram_context = 0;
+    int64_t ram_compute = 0;
+
+    // why a part does not run, empty if it does
+    std::string why_kv_paging;
+    std::string why_prefetch_token;
+    std::string why_prefetch_prompt;
+    std::string why_lookup_gpu;
+    int64_t     expert_ram_min = 0; // for the experts that one step can need
+};
+
+struct common_io_plan {
+    common_io_need need; // what it was made with
+    std::string idle; // why there is nothing to move, empty otherwise
+    bool reset = false; // llama.cpp has to choose the sizes and the placement
+    common_io_sizes sizes;
+    std::vector<std::string> warnings; // something that the user gave is not used, or not as given
+
+    // why a part does not run, empty if it does
+    std::string why_kv_paging;
+    std::string why_prefetch_token;
+    std::string why_prefetch_prompt;
+    std::string why_lookup_gpu;
+};
+
+// the needs with these sizes, false if not possible
+using common_io_measure = std::function<bool(const common_io_sizes & sizes, common_io_need & need)>;
+
+common_io_plan common_io_engine_decide(const common_io_wish & wish, const common_io_pc & pc, const common_io_model & model, const common_io_measure & measure);

@@ -1,0 +1,1349 @@
+#include "io-engine.h"
+
+#include "arg.h"
+#include "common.h"
+#include "fit.h"
+#include "log.h"
+#include "llama-cpp.h"
+#include "speculative.h"
+
+#include "../src/llama-ext.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cinttypes>
+#include <cmath>
+#include <cstring>
+#include <map>
+#include <sstream>
+#include <stdexcept>
+
+#if defined(__linux__)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
+static constexpr int64_t MiB = 1024ll*1024;
+static constexpr int64_t GiB = 1024ll*MiB;
+
+#define IO_INF(fmt, ...) LOG_INF("io-engine: " fmt "\n", __VA_ARGS__)
+#define IO_WRN(fmt, ...) LOG_WRN("io-engine: " fmt "\n", __VA_ARGS__)
+
+//
+// options
+//
+
+static std::string size_str(int64_t bytes) {
+    return bytes >= 10*GiB || (bytes >= GiB && bytes % GiB == 0) ? string_format("%.1f GiB", (double) bytes/GiB) : string_format("%" PRId64 " MiB", bytes/MiB);
+}
+
+static std::string trim(const std::string & s) {
+    const auto first = std::find_if_not(s.begin(), s.end(), [](unsigned char c) { return std::isspace(c); });
+    const auto last  = std::find_if_not(s.rbegin(), s.rend(), [](unsigned char c) { return std::isspace(c); }).base();
+    return first < last ? std::string(first, last) : "";
+}
+
+static std::string lower(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+    return s;
+}
+
+// 32G, 1.5GiB, 32768M or 32768 (MiB), -1 if it is not a size
+static int64_t parse_size(const std::string & value) {
+    size_t n = 0;
+    double x = 0.0;
+    try {
+        x = std::stod(value, &n);
+    } catch (const std::exception &) {
+        return -1;
+    }
+    const std::string unit = lower(trim(value.substr(n)));
+    const double scale =
+        unit.empty() || unit == "m" || unit == "mb" || unit == "mib" ? (double) MiB :
+        unit == "g" || unit == "gb" || unit == "gib"                 ? (double) GiB :
+        unit == "t" || unit == "tb" || unit == "tib"                 ? (double) GiB*1024 : 0.0;
+    const double bytes = x*scale;
+    return bytes >= 1.0 && bytes < 1e18 ? (int64_t) bytes : -1;
+}
+
+struct io_option {
+    const char * name;
+    const char * values;
+    const char * help;
+    bool (*set)(common_params_io_engine & io, const std::string & value); // false if the value is not possible
+    std::string (*get)(const common_params_io_engine & io);
+};
+
+static bool parse_switch(common_io_switch & res, const std::string & value) {
+    const std::string v = lower(value);
+    if (common_arg_utils::is_autoy(v)) {
+        res = COMMON_IO_AUTO;
+    } else if (common_arg_utils::is_truthy(v)) {
+        res = COMMON_IO_ON;
+    } else if (common_arg_utils::is_falsey(v)) {
+        res = COMMON_IO_OFF;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+static const char * switch_str(common_io_switch s) {
+    return s == COMMON_IO_ON ? "on" : s == COMMON_IO_OFF ? "off" : "auto";
+}
+
+static const io_option io_options[] = {
+    {
+        "kv-paging", "auto|on|off",
+        "the KV cache stays in RAM: the GPU keeps its index and loads only the entries that a token picks. for models with a trained index (sparse attention)",
+        [](common_params_io_engine & io, const std::string & v) { return parse_switch(io.kv_paging, v); },
+        [](const common_params_io_engine & io) { return std::string(switch_str(io.kv_paging)); },
+    },
+    {
+        "kv-pool", "N",
+        "entries per layer that stay on the GPU with kv-paging (default: 8192)",
+        [](common_params_io_engine & io, const std::string & v) {
+            char * end = nullptr;
+            const unsigned long n = std::strtoul(v.c_str(), &end, 10);
+            if (v.empty() || !std::isdigit((unsigned char) v[0]) || *end != '\0' || n > 65536) {
+                return false;
+            }
+            io.kv_pool = (uint32_t) n;
+            return true;
+        },
+        [](const common_params_io_engine & io) { return std::to_string(io.kv_pool); },
+    },
+    {
+        "prefetch-token", "auto|on|off",
+        "while writing, the missing experts are copied while the GPU computes the attention. for models that choose their experts before it",
+        [](common_params_io_engine & io, const std::string & v) { return parse_switch(io.prefetch_token, v); },
+        [](const common_params_io_engine & io) { return std::string(switch_str(io.prefetch_token)); },
+    },
+    {
+        "prefetch-prompt", "auto|on|off",
+        "while reading a prompt, the experts of the next layer are copied while the GPU computes this one",
+        [](common_params_io_engine & io, const std::string & v) { return parse_switch(io.prefetch_prompt, v); },
+        [](const common_params_io_engine & io) { return std::string(switch_str(io.prefetch_prompt)); },
+    },
+    {
+        "expert-ram", "auto|all|SIZE",
+        "RAM for the experts, e.g. 32G. the others are read from the drive when they are needed. auto: all experts if they fit, else what is free",
+        [](common_params_io_engine & io, const std::string & v) {
+            const std::string l = lower(v);
+            const int64_t size = l == "auto" ? -1 : l == "all" ? 0 : parse_size(v);
+            if (size < 0 && l != "auto") {
+                return false;
+            }
+            io.expert_ram = size;
+            return true;
+        },
+        [](const common_params_io_engine & io) {
+            return io.expert_ram < 0 ? std::string("auto") : io.expert_ram == 0 ? std::string("all") : std::to_string(io.expert_ram/MiB) + "M";
+        },
+    },
+    {
+        "expert-heat", "FILE",
+        "remembers the most used experts for the next start, if expert-ram does not hold all of them",
+        [](common_params_io_engine & io, const std::string & v) { io.expert_heat = v; return !v.empty(); },
+        [](const common_params_io_engine & io) { return io.expert_heat; },
+    },
+    {
+        "lookup", "auto|cpu|gpu",
+        "who finds the experts in the GPU cache. prefetch-token needs cpu. auto: gpu on NVIDIA, else cpu",
+        [](common_params_io_engine & io, const std::string & v) {
+            const std::string l = lower(v);
+            if (l != "auto" && l != "cpu" && l != "gpu") {
+                return false;
+            }
+            io.lookup_gpu = l == "auto" ? COMMON_IO_AUTO : l == "gpu" ? COMMON_IO_ON : COMMON_IO_OFF;
+            return true;
+        },
+        [](const common_params_io_engine & io) {
+            return std::string(io.lookup_gpu == COMMON_IO_AUTO ? "auto" : io.lookup_gpu == COMMON_IO_ON ? "gpu" : "cpu");
+        },
+    },
+};
+
+common_params_io_engine common_io_engine_parse(const std::string & value) {
+    std::vector<std::string> parts;
+    {
+        std::istringstream ss(value);
+        std::string part;
+        while (std::getline(ss, part, ',')) {
+            parts.push_back(trim(part));
+        }
+    }
+
+    common_params_io_engine res;
+    const std::string engine = parts.empty() ? "" : lower(parts[0]);
+    if (engine != "genesis" && engine != "reveries") {
+        throw std::invalid_argument("unknown I/O engine '" + engine + "', it is genesis or reveries");
+    }
+    res.reveries = engine == "reveries";
+
+    for (size_t i = 1; i < parts.size(); i++) {
+        const std::string & part = parts[i];
+        if (part.empty()) {
+            continue;
+        }
+        if (!res.reveries) {
+            res.warnings.push_back("genesis has no options, " + part + " is ignored");
+            continue;
+        }
+        const size_t eq = part.find('=');
+        std::string name = lower(trim(part.substr(0, eq)));
+        std::replace(name.begin(), name.end(), '_', '-');
+        const std::string val = eq == std::string::npos ? "on" : trim(part.substr(eq + 1));
+
+        const auto * opt = std::find_if(std::begin(io_options), std::end(io_options), [&](const io_option & o) { return name == o.name; });
+        if (opt == std::end(io_options)) {
+            std::string names;
+            for (const io_option & o : io_options) {
+                names += (names.empty() ? "" : ", ") + std::string(o.name);
+            }
+            res.warnings.push_back("there is no option " + name + ", it is ignored. the options are " + names);
+            continue;
+        }
+        const common_params_io_engine before = res;
+        if (eq == std::string::npos && std::string(opt->values).find("|on|") == std::string::npos) {
+            res.warnings.push_back(std::string(opt->name) + " needs a value (" + opt->values + "), it is ignored");
+        } else if (!opt->set(res, val)) {
+            res = before;
+            res.warnings.push_back(std::string(opt->name) + "=" + val + " is not possible (" + opt->values + "), " +
+                (opt->get(res).empty() ? "it is ignored" : opt->get(res) + " is used"));
+        }
+    }
+    return res;
+}
+
+void common_io_engine_early(int argc, char ** argv) {
+    const char * env = getenv("LLAMA_ARG_IO_ENGINE");
+    std::string value = env ? env : "";
+    for (int i = 1; i + 1 < argc; i++) {
+        if (strcmp(argv[i], "--io-engine") == 0 || strcmp(argv[i], "--io_engine") == 0) {
+            value = argv[i + 1];
+        }
+    }
+    if (lower(trim(value)).rfind("reveries", 0) != 0) {
+        return;
+    }
+#if !defined(_WIN32)
+    // with more than 2, the copies can block the computing
+    setenv("GPU_MAX_HW_QUEUES", "2", 0);
+    // wait for the GPU without interrupts
+    setenv("ROC_ACTIVE_WAIT_TIMEOUT", "3000", 0);
+#endif
+}
+
+std::string common_io_engine_str(const common_params_io_engine & io) {
+    if (!io.reveries) {
+        return "genesis";
+    }
+    const common_params_io_engine standard;
+    std::string res = "reveries";
+    for (const io_option & o : io_options) {
+        if (o.get(io) != o.get(standard)) {
+            res += "," + std::string(o.name) + "=" + o.get(io);
+        }
+    }
+    return res;
+}
+
+// lines of at most 70 characters for the help
+static std::string wrap(const std::string & text, size_t indent) {
+    std::string res;
+    std::string line;
+    std::istringstream words(text);
+    std::string word;
+    while (words >> word) {
+        if (!line.empty() && indent + line.size() + 1 + word.size() > 70) {
+            res += std::string(indent, ' ') + line + "\n";
+            line.clear();
+        }
+        line += (line.empty() ? "" : " ") + word;
+    }
+    return res + std::string(indent, ' ') + line + "\n";
+}
+
+std::string common_io_engine_help() {
+    std::string res =
+        wrap("who stores the experts of a MoE model and the KV cache, and moves them between the drive, the RAM and the GPU (default: genesis)", 0) + "\n" +
+        wrap("genesis: llama.cpp as it is. it has no options", 0) + "\n" +
+        wrap("reveries: looks at the GPU, the RAM and the model first, and chooses the sizes that you do not give (--ctx-size, --ubatch-size, --moe-cache-mib, "
+             "--load-mode). the experts are in RAM, the most used ones on the GPU, and data is copied ahead of time. parts that the GPU or the model cannot do stay off, "
+             "and sizes that do not fit are lowered (not with --fit off). the log has a warning for each of these, and a list of what runs", 0) + "\n" +
+        "options of reveries, each after a comma:\n";
+    for (const io_option & o : io_options) {
+        res += "  " + std::string(o.name) + "=" + o.values + "\n" + wrap(o.help, 6);
+    }
+    return res +
+        "\n"
+        "examples:\n"
+        "  --io-engine reveries\n"
+        "  --io-engine reveries,kv-paging=off,expert-ram=32G";
+}
+
+llama_io_engine_params common_io_engine_to_llama(const common_params_io_engine & io) {
+    if (!io.reveries) {
+        return {};
+    }
+    llama_io_engine_params res = llama_io_engine_reveries_params();
+    res.kv_paging       = io.kv_paging       != COMMON_IO_OFF;
+    res.prefetch_token  = io.prefetch_token  != COMMON_IO_OFF;
+    res.prefetch_prompt = io.prefetch_prompt != COMMON_IO_OFF;
+    res.lookup_device   = io.lookup_gpu      == COMMON_IO_ON;
+    res.prefetch_prompt_min = io.two_layers ? res.prefetch_prompt_min : 0;
+    res.kv_pool         = io.kv_pool;
+    res.expert_ram      = (size_t) std::max<int64_t>(io.expert_ram, 0);
+    res.expert_heat     = io.expert_heat.empty() ? nullptr : io.expert_heat.c_str();
+    return res;
+}
+
+//
+// the decisions
+//
+
+namespace {
+
+// RAM that stays free for the system and other programs
+constexpr int64_t ram_reserve = 4*GiB;
+// RAM for the prompts that the server keeps, at least
+constexpr int64_t prompt_ram_min = 512*MiB;
+
+struct io_planner {
+    const common_io_wish    & wish;
+    const common_io_pc      & pc;
+    const common_io_model   & model;
+    const common_io_measure & measure;
+
+    common_io_plan plan = {};
+
+    common_io_need need = {};           // of the last sizes that were tried
+    int64_t        cache_min = 256*MiB; // a cache smaller than this is not worth a larger batch
+
+    // the same sizes are tried several times
+    std::map<std::vector<int64_t>, std::pair<bool, common_io_need>> known = {};
+
+    bool look(const common_io_sizes & s, common_io_need & n) {
+        const auto [it, is_new] = known.try_emplace({ s.n_ctx, s.n_ubatch, s.cache, s.experts_ram, s.draft, s.kv_paging, s.prefetch_token, s.prefetch_prompt, s.two_layers, s.lookup_gpu });
+        if (is_new) {
+            it->second.first = measure(s, it->second.second);
+        }
+        n = it->second.second;
+        return it->second.first;
+    }
+
+    void warn(const std::string & text) {
+        plan.warnings.push_back(text);
+    }
+
+    int64_t margin(size_t i) const {
+        return pc.margins.empty() ? GiB : pc.margins[std::min(i, pc.margins.size() - 1)];
+    }
+
+    // what given sizes leave for buffers of the GPU libraries
+    int64_t margin_given(size_t i) const {
+        return std::max<int64_t>(margin(i) - 384*MiB, 640*MiB);
+    }
+
+    // the largest cache with these needs
+    int64_t room(const common_io_need & n, bool given) const {
+        double  sum = 0.0;
+        int64_t res = INT64_MAX;
+        auto weight = [&](size_t i) { return (double) std::max<int64_t>(pc.gpus[i] - n.gpus[i].model - n.gpus[i].context, 1); };
+        for (size_t i = 0; i < pc.gpus.size(); i++) {
+            sum += weight(i);
+        }
+        for (size_t i = 0; i < pc.gpus.size(); i++) {
+            const int64_t r = pc.gpus[i] - (n.gpus[i].total() - n.gpus[i].cache) - (given ? margin_given(i) : margin(i));
+            if (r <= 0) {
+                return r;
+            }
+            res = std::min(res, (int64_t) std::min((double) r*sum/weight(i), 1e18));
+        }
+        return res;
+    }
+
+    int64_t gpu_total(const common_io_need & n) const {
+        int64_t res = 0;
+        for (const auto & g : n.gpus) {
+            res += g.total();
+        }
+        return res;
+    }
+
+    std::string gpu_free_str() const {
+        int64_t sum = 0;
+        for (const int64_t f : pc.gpus) {
+            sum += f;
+        }
+        return size_str(sum) + " of GPU memory are free";
+    }
+
+    common_io_plan idle(const std::string & why, bool reset = false, bool keep_cache = false) {
+        plan.idle  = why;
+        plan.reset = reset;
+        plan.sizes.cache           = keep_cache ? wish.cache : 0;
+        plan.sizes.kv_paging       = false;
+        plan.sizes.prefetch_token  = false;
+        plan.sizes.prefetch_prompt = false;
+        plan.sizes.lookup_gpu      = false;
+        plan.sizes.expert_ram      = 0;
+        if (wish.cache > 0 && !keep_cache) {
+            warn("--moe-cache-mib is not used: " + why);
+        }
+        const std::pair<common_io_switch, const char *> switches[] = {
+            { wish.io.kv_paging, "kv-paging=on" }, { wish.io.prefetch_token, "prefetch-token=on" }, { wish.io.prefetch_prompt, "prefetch-prompt=on" }, { wish.io.lookup_gpu, "lookup=gpu" },
+        };
+        for (const auto & [s, name] : switches) {
+            if (s == COMMON_IO_ON) {
+                warn(std::string(name) + " is not used: " + why);
+            }
+        }
+        if (wish.io.expert_ram > 0) {
+            warn("expert-ram is not used: " + why);
+        }
+        return plan;
+    }
+
+    // the whole model on the GPUs
+    bool fits_whole() {
+        common_io_sizes s;
+        s.n_ctx    = wish.n_ctx    > 0 ? wish.n_ctx    : std::min<uint32_t>(model.n_ctx_train, 32768);
+        s.n_ubatch = wish.n_ubatch > 0 ? wish.n_ubatch : 512;
+        common_io_need n;
+        return look(s, n) && room(n, false) > 0;
+    }
+
+    // which parts can run with this model and these GPUs
+    bool find_parts() {
+        auto & s = plan.sizes;
+        const auto & io = wish.io;
+        s.experts_ram     = true;
+        s.cache           = cache_min;
+        s.n_ctx           = std::min<uint32_t>(wish.n_ctx > 0 ? wish.n_ctx : model.n_ctx_train, 8192);
+        s.n_ubatch        = std::min<uint32_t>(wish.n_ubatch > 0 ? wish.n_ubatch : 2048, s.n_ctx);
+        s.kv_paging       = io.kv_paging       != COMMON_IO_OFF;
+        const bool try_ahead = pc.two_queues || io.prefetch_prompt == COMMON_IO_ON;
+        const bool try_token = pc.two_queues || io.prefetch_token  == COMMON_IO_ON;
+        s.prefetch_prompt = io.prefetch_prompt != COMMON_IO_OFF && try_ahead;
+        s.two_layers      = s.prefetch_prompt;
+        // the lookup on the GPU leaves nothing to copy ahead
+        s.lookup_gpu      = io.lookup_gpu == COMMON_IO_ON || (io.lookup_gpu == COMMON_IO_AUTO && pc.gpu_lookup && io.prefetch_token != COMMON_IO_ON);
+        s.prefetch_token  = io.prefetch_token != COMMON_IO_OFF && !s.lookup_gpu && try_token;
+        if (!look(s, need)) {
+            return false;
+        }
+
+        if (s.lookup_gpu && !need.why_lookup_gpu.empty()) {
+            if (io.lookup_gpu == COMMON_IO_ON) {
+                warn("lookup=gpu is not possible, cpu is used: " + need.why_lookup_gpu);
+            }
+            plan.why_lookup_gpu = need.why_lookup_gpu;
+            s.lookup_gpu     = false;
+            s.prefetch_token = io.prefetch_token != COMMON_IO_OFF && try_token;
+            if (!look(s, need)) {
+                return false;
+            }
+        }
+
+        const std::string one_queue = "not tested with this GPU backend (=on tries it)";
+        auto part = [&](bool & on, common_io_switch asked, const char * name, const std::string & why_not, std::string & why) {
+            if (asked == COMMON_IO_OFF) {
+                why = "switched off";
+            } else if (on && why_not.empty()) {
+                return;
+            } else {
+                why = why_not;
+                if (asked == COMMON_IO_ON) {
+                    warn(std::string(name) + "=on is not possible: " + why);
+                }
+            }
+            on = false;
+        };
+        part(s.kv_paging,       io.kv_paging,       "kv-paging",       need.why_kv_paging, plan.why_kv_paging);
+        part(s.prefetch_token,  io.prefetch_token,  "prefetch-token",  s.lookup_gpu ? "the GPU finds and copies the experts itself (lookup=gpu)" : !try_token ? one_queue : need.why_prefetch_token, plan.why_prefetch_token);
+        part(s.prefetch_prompt, io.prefetch_prompt, "prefetch-prompt", !try_ahead ? one_queue : need.why_prefetch_prompt, plan.why_prefetch_prompt);
+        return true;
+    }
+
+    // the context size, if it is not given
+    uint32_t choose_ctx() {
+        common_io_sizes s = plan.sizes;
+        common_io_need  lo, hi;
+        s.prefetch_prompt = false;
+        s.two_layers      = false;
+        s.n_ubatch        = std::min<uint32_t>(wish.n_ubatch > 0 ? wish.n_ubatch : 2048, model.n_ctx_min);
+        s.n_ctx           = std::min(model.n_ctx_min, model.n_ctx_train);
+        if (model.n_ctx_train <= s.n_ctx || !look(s, lo)) {
+            return s.n_ctx;
+        }
+        const uint32_t n_lo = s.n_ctx;
+        s.n_ctx = model.n_ctx_train;
+        if (!look(s, hi)) {
+            return n_lo;
+        }
+        // both grow with the size
+        const double per_gpu = (double) (gpu_total(hi) - gpu_total(lo))/(model.n_ctx_train - n_lo);
+        const double per_ram = (double) (hi.ram_context - lo.ram_context)/(model.n_ctx_train - n_lo);
+        double gpu_max = 0.0;
+        for (const int64_t f : pc.gpus) {
+            gpu_max += (double) f/8;
+        }
+        const double ram_left = (double) (pc.ram - ram_reserve - lo.experts - ram_rest(lo));
+        const double ram_max  = pc.ram == 0 ? 1e18 : std::max(ram_left/2, (double) pc.ram/32);
+
+        uint32_t n = model.n_ctx_train;
+        while (n/2 >= n_lo && (per_gpu*n > gpu_max || per_ram*n > ram_max)) {
+            n /= 2;
+        }
+        return n;
+    }
+
+    // what needs RAM beside the experts and the prompts
+    static int64_t ram_rest(const common_io_need & n) {
+        return n.ram_weights + n.ram_context + n.ram_compute;
+    }
+
+    // the batch size, the copies ahead and the cache
+    bool choose_gpu() {
+        auto & s = plan.sizes;
+        const bool prefetch = s.prefetch_prompt;
+
+        struct candidate {
+            uint32_t n_ubatch;
+            int      n_layers; // that are copied ahead at a time, 0 = not ahead
+        };
+        // one layer at a time, if the model allows it
+        bool one_layer = false;
+        if (prefetch) {
+            common_io_sizes one = s;
+            common_io_need  n;
+            one.two_layers = false;
+            one.cache      = cache_min;
+            one_layer = look(one, n) && n.why_prefetch_prompt.empty();
+        }
+        auto candidates = [&](bool keep_ubatch) {
+            std::vector<candidate> res;
+            if (wish.n_ubatch > 0) {
+                for (uint32_t ub = wish.n_ubatch; ub == wish.n_ubatch || (!keep_ubatch && ub >= 256); ub /= 2) {
+                    for (int n = prefetch ? 2 : 0; n >= (prefetch && one_layer ? 1 : 0); n--) {
+                        if (n != 2 || ub >= 2048) { // smaller batches do not copy whole layers
+                            res.push_back({ ub, n });
+                        }
+                    }
+                }
+                return res;
+            }
+            // the fastest first
+            for (const int n : { 2, 1 }) {
+                for (const uint32_t ub : { 4096, 2048, 1024, 512 }) {
+                    if (n == 2 && ub < 2048) {
+                        continue; // such batches do not copy whole layers
+                    }
+                    if (ub <= 512 || (ub <= s.n_ctx && (wish.n_batch == 0 || ub <= wish.n_batch))) {
+                        if (prefetch && (n == 2 || one_layer)) {
+                            res.push_back({ ub, n });
+                        }
+                        if (n == 1 && !(prefetch && one_layer)) {
+                            res.push_back({ ub, 0 });
+                        }
+                    }
+                }
+            }
+            return res;
+        };
+        // the compute buffer is at the expense of the cache
+        auto worth_it = [&]() {
+            int64_t lent = 0;
+            for (const auto & g : need.gpus) {
+                lent += g.lent;
+            }
+            if (wish.n_ubatch > 0 || s.n_ubatch <= 512 || lent > 0) {
+                return true;
+            }
+            common_io_sizes small = s;
+            common_io_need  n;
+            small.n_ubatch        = 512;
+            small.prefetch_prompt = false;
+            small.two_layers      = false;
+            return !look(small, n) || room(n, false) - room(need, false) <= room(n, false)/4;
+        };
+        auto attempt = [&](const candidate & c, bool keep_cache) {
+            s.n_ubatch        = c.n_ubatch;
+            s.prefetch_prompt = c.n_layers > 0;
+            s.two_layers      = c.n_layers == 2;
+            // the buffers depend on the cache too
+            s.cache = wish.cache > 0 ? wish.cache : cache_min;
+            for (int i = 0; i < 6; i++) {
+                if (!look(s, need) || !need.why_prefetch_prompt.empty()) {
+                    return false;
+                }
+                if (!worth_it()) {
+                    return false;
+                }
+                if (wish.cache > 0 && s.cache == wish.cache && room(need, true) >= wish.cache) {
+                    return true;
+                }
+                if (keep_cache) {
+                    return false;
+                }
+                // 8 MiB for the state of the cache on the GPU
+                int64_t size = std::min(room(need, false) - 8*MiB, std::max<int64_t>(need.experts, cache_min));
+                if (wish.cache > 0) {
+                    size = std::min(size, wish.cache);
+                }
+                if (size < cache_min) {
+                    return false;
+                }
+                if (i > 0 && size >= s.cache) {
+                    return true;
+                }
+                s.cache = size;
+            }
+            return false;
+        };
+        auto first_that_fits = [&](bool keep_ubatch, bool keep_cache) {
+            const auto cs = candidates(keep_ubatch);
+            return std::any_of(cs.begin(), cs.end(), [&](const auto & c) { return attempt(c, keep_cache); });
+        };
+        // the smallest one tells quickly if there is any
+        const bool ok = attempt(candidates(wish.no_lowering).back(), wish.no_lowering && wish.cache > 0) && (
+            (wish.cache > 0 && first_that_fits(true, true)) ||
+            ((wish.cache == 0 || !wish.no_lowering) && first_that_fits(true, false)) ||
+            (!wish.no_lowering && first_that_fits(false, false)));
+        if (!ok) {
+            s.prefetch_prompt = prefetch;
+            s.two_layers      = prefetch;
+        }
+        return ok;
+    }
+
+    // where the experts go, and the RAM for the prompts
+    void choose_ram() {
+        auto & s = plan.sizes;
+        const int64_t experts = need.experts;
+        const int64_t rest    = ram_rest(need);
+        const int64_t prompts = wish.prompt_ram_given ? wish.prompt_ram : std::min(wish.prompt_ram, prompt_ram_min);
+        const bool    known   = pc.ram > 0;
+        const int64_t free    = known ? pc.ram - rest - prompts - ram_reserve : INT64_MAX/2; // for the experts
+
+        const int64_t most  = pc.pinned_max > 0 ? pc.pinned_max - need.ram_context - need.ram_compute : INT64_MAX/2; // that can be pinned
+
+        const int64_t asked  = wish.io.expert_ram;
+        const bool    part   = asked > 0 && asked < experts;
+        const bool    loaded = wish.load_mode && !wish.mapped; // the user wants the whole file loaded
+
+        // all pinned, a part of them, or the page cache
+        const bool all = !part && ((experts <= std::min(free, most) && (pc.pinned || loaded || asked >= 0)) || (wish.no_lowering && (asked >= 0 || loaded)));
+        int64_t limit = all ? experts + experts/8 + 64*MiB : 0; // the places are a bit larger than the experts
+        std::string why_not;
+        if (!all && (part || pc.pinned || asked >= 0)) {
+            limit = std::min(free, most);
+            if (part) {
+                limit = wish.no_lowering ? asked : std::min(std::max(asked, need.expert_ram_min), asked <= free + ram_reserve/2 ? most : limit);
+            }
+            const std::string have = experts > most && most < free ? "the GPU driver can pin " + size_str(pc.pinned_max) + " of RAM" : size_str(pc.ram) + " of RAM are available";
+            if (limit < need.expert_ram_min) {
+                limit   = 0;
+                why_not = "there is too little RAM, " + have;
+            } else if (part && limit > asked) {
+                warn(string_format("expert-ram=%s is too small, %s is used: one step can need that much", size_str(asked).c_str(), size_str(limit).c_str()));
+            } else if (asked >= 0 && limit != asked) {
+                warn(string_format("expert-ram=%s does not fit, %s is used: %s", asked == 0 ? "all" : size_str(asked).c_str(), size_str(limit).c_str(), have.c_str()));
+            }
+            if (why_not.empty() && !pc.drive) {
+                limit   = 0;
+                why_not = "this needs Linux, one GPU and a drive with direct I/O";
+            }
+        }
+        if (all && wish.mapped && !pc.drive) {
+            limit   = 0;
+            why_not = "this needs Linux, one GPU and a drive with direct I/O, or another --load-mode";
+        }
+        if (limit == 0 && asked >= 0) {
+            warn("expert-ram=" + (asked == 0 ? "all" : size_str(asked)) + " is not possible, the system keeps in RAM what fits: " + why_not);
+        }
+        s.mapped = !all || wish.mapped;
+        if (s.mapped && loaded) {
+            warn("--load-mode mmap is used: " + std::string(part ? "only then experts can stay on the drive" :
+                experts > most ? "the GPU driver can pin only " + size_str(pc.pinned_max) + " of RAM" : "not all the experts fit in the RAM"));
+        }
+        s.expert_ram = s.mapped ? limit : 0;
+        s.direct_io = known && 2*experts + rest + prompts + ram_reserve > pc.ram;
+        const bool pinned = !s.mapped || s.expert_ram > 0;
+        if (!pinned && s.prefetch_prompt) {
+            s.prefetch_prompt = false;
+            plan.why_prefetch_prompt = "the experts are not in pinned memory";
+            if (wish.io.prefetch_prompt == COMMON_IO_ON) {
+                warn("prefetch-prompt=on is not possible: " + plan.why_prefetch_prompt);
+            }
+        }
+
+        // what is left for the prompts
+        s.prompt_ram = wish.prompt_ram;
+        if (known && wish.prompt_ram > prompt_ram_min) {
+            const int64_t used = s.mapped ? std::min(s.expert_ram, experts) : experts;
+            const int64_t left = std::max(pc.ram - rest - used - ram_reserve, prompt_ram_min);
+            if (wish.prompt_ram > left) {
+                if (wish.prompt_ram_given) {
+                    warn(string_format("--cache-ram %" PRId64 " does not fit, %" PRId64 " is used", wish.prompt_ram/MiB, left/MiB));
+                }
+                s.prompt_ram = left;
+            }
+        }
+    }
+
+    common_io_plan run() {
+        auto & s = plan.sizes;
+        s.n_ctx      = wish.n_ctx;
+        s.n_ubatch   = wish.n_ubatch;
+        s.prompt_ram = wish.prompt_ram;
+        s.mapped     = wish.mapped;
+
+        if (pc.gpus.empty()) {
+            return idle("no GPU is used");
+        }
+        if (pc.gpu_shares_ram) {
+            return idle("the GPU shares the RAM with the CPU", false, true);
+        }
+        if (model.n_expert == 0) {
+            return idle("the model has no experts");
+        }
+        if (!wish.placement && fits_whole()) {
+            return idle("the whole model fits in the GPU memory");
+        }
+
+        if (!find_parts()) {
+            return idle("the memory that the model needs could not be measured", false, true);
+        }
+        if (need.experts == 0) {
+            return idle("no layer has all of its experts in RAM (--cpu-moe)");
+        }
+        cache_min = std::clamp<int64_t>(need.experts/200, 256*MiB, GiB);
+
+        // the RAM first, the sizes on the GPU depend on it
+        s.n_ctx = wish.n_ctx > 0 ? wish.n_ctx : choose_ctx();
+        s.cache = cache_min;
+        const uint32_t n_ctx_first = s.n_ctx;
+        std::string why_ctx = gpu_free_str();
+        if (!look(s, need)) {
+            return idle("the memory that the model needs could not be measured", false, true);
+        }
+        auto ram_full = [&]() {
+            return pc.ram > 0 && !wish.no_lowering && ram_rest(need) + ram_reserve/2 > pc.ram;
+        };
+        if (s.kv_paging && ram_full()) {
+            // the KV cache can still fit on the GPU
+            common_io_sizes other = s;
+            common_io_need  n;
+            other.kv_paging = false;
+            if (look(other, n) && room(n, false) >= cache_min) {
+                s    = other;
+                need = n;
+                plan.why_kv_paging = "the KV cache does not fit in the RAM, but in the GPU memory";
+                if (wish.io.kv_paging == COMMON_IO_ON) {
+                    warn("kv-paging=on is not possible: " + plan.why_kv_paging);
+                }
+            }
+            while (ram_full() && s.n_ctx/2 >= std::min(model.n_ctx_min, model.n_ctx_train)) {
+                s.n_ctx /= 2;
+                why_ctx = size_str(pc.ram) + " of RAM are available";
+                look(s, need);
+            }
+        }
+        choose_ram();
+
+        const bool prefetch = s.prefetch_prompt;
+        bool ok = choose_gpu();
+        while (!ok && (wish.n_ctx == 0 || !wish.no_lowering) && s.n_ctx/2 >= std::min(model.n_ctx_min, model.n_ctx_train)) {
+            s.n_ctx /= 2;
+            why_ctx = gpu_free_str();
+            ok = choose_gpu();
+        }
+        if (!ok && wish.draft && !wish.no_lowering) {
+            s.draft = false;
+            s.n_ctx = n_ctx_first;
+            while (!(ok = choose_gpu()) && s.n_ctx/2 >= std::min(model.n_ctx_min, model.n_ctx_train)) {
+                s.n_ctx /= 2;
+                why_ctx = gpu_free_str();
+            }
+            if (ok) {
+                warn("the draft model does not fit, it is not used: writing is slower. " + gpu_free_str());
+            }
+        }
+        if (!ok && wish.no_lowering && (wish.n_ctx > 0 || wish.n_ubatch > 0 || wish.cache > 0)) {
+            s.n_ctx           = n_ctx_first;
+            s.n_ubatch        = wish.n_ubatch > 0 ? wish.n_ubatch : 512;
+            s.cache           = wish.cache    > 0 ? wish.cache    : cache_min;
+            s.prefetch_prompt = false;
+            s.two_layers      = false;
+            warn("the sizes do not fit (" + gpu_free_str() + "), but --fit off keeps them");
+            ok = true;
+        }
+        if (!ok) {
+            plan.warnings.clear();
+            idle("the model does not fit in the GPU memory, even with all the experts in RAM", true);
+            warn("llama.cpp chooses the sizes and what runs on the CPU: the model does not fit in the GPU memory, even with all the experts in RAM");
+            return plan;
+        }
+
+        if (prefetch && !s.prefetch_prompt) {
+            plan.why_prefetch_prompt = "two layers of experts do not fit in the GPU memory beside the rest";
+            if (wish.io.prefetch_prompt == COMMON_IO_ON) {
+                warn("prefetch-prompt=on is not possible: " + plan.why_prefetch_prompt);
+            }
+        }
+        if (wish.n_ctx > 0 && s.n_ctx != wish.n_ctx) {
+            warn(string_format("--ctx-size %u does not fit, %u is used: %s", wish.n_ctx, s.n_ctx, why_ctx.c_str()) +
+                (!s.kv_paging ? ", and the KV cache is there too because kv-paging is off (" + plan.why_kv_paging + ")" : ""));
+        }
+        if (wish.n_ubatch > 0 && s.n_ubatch != wish.n_ubatch) {
+            warn(string_format("--ubatch-size %u does not fit, %u is used: %s", wish.n_ubatch, s.n_ubatch, gpu_free_str().c_str()));
+        }
+        if (wish.cache > 0 && s.cache != wish.cache) {
+            warn(string_format("--moe-cache-mib %" PRId64 " does not fit, %" PRId64 " is used: %s", wish.cache/MiB, s.cache/MiB, gpu_free_str().c_str()));
+        }
+        plan.need = need;
+        return plan;
+    }
+};
+
+} // namespace
+
+common_io_plan common_io_engine_decide(const common_io_wish & wish, const common_io_pc & pc, const common_io_model & model, const common_io_measure & measure) {
+    io_planner planner = { wish, pc, model, measure };
+    return planner.run();
+}
+
+//
+// the plan for a real model
+//
+
+namespace {
+
+// no messages while something is only tried out
+struct io_quiet {
+    ggml_log_callback callback;
+    void * user_data;
+
+    io_quiet() {
+        llama_log_get(&callback, &user_data);
+        llama_log_set([](ggml_log_level, const char * text, void * data) {
+            const io_quiet * self = (const io_quiet *) data;
+            self->callback(GGML_LOG_LEVEL_DEBUG, text, self->user_data);
+        }, this);
+    }
+    ~io_quiet() {
+        llama_log_set(callback, user_data);
+    }
+};
+
+// sets the params that the plan decides on
+void io_apply(common_params & params, const common_io_sizes & s, const common_io_wish & wish) {
+    params.n_ctx          = s.n_ctx;
+    params.n_ubatch       = s.n_ubatch;
+    params.moe_cache_size = (size_t) s.cache;
+    if (wish.n_batch == 0) {
+        params.n_batch = std::max(params.n_batch, params.n_ubatch);
+    }
+    if (!wish.placement) {
+        auto & tbo = params.tensor_buft_overrides;
+        if (tbo.size() < llama_max_tensor_buft_overrides()) {
+            tbo.resize(llama_max_tensor_buft_overrides(), { nullptr, nullptr });
+        }
+        tbo[0] = s.experts_ram ? llm_ffn_exps_cpu_override() : llama_model_tensor_buft_override { nullptr, nullptr };
+        params.n_gpu_layers = -2; // all
+    }
+    if (!s.draft) {
+        params.speculative.types = { COMMON_SPECULATIVE_TYPE_NONE };
+        params.speculative.draft.mparams = {};
+    }
+    auto & io = params.io_engine;
+    io.no_draft        = !s.draft;
+    io.kv_paging       = s.kv_paging       ? COMMON_IO_ON : COMMON_IO_OFF;
+    io.prefetch_token  = s.prefetch_token  ? COMMON_IO_ON : COMMON_IO_OFF;
+    io.prefetch_prompt = s.prefetch_prompt ? COMMON_IO_ON : COMMON_IO_OFF;
+    io.two_layers      = s.two_layers;
+    io.lookup_gpu      = s.lookup_gpu      ? COMMON_IO_ON : COMMON_IO_OFF;
+    io.expert_ram      = s.expert_ram;
+}
+
+// the draft head of the model, or one in a file of its own
+bool uses_mtp(const common_params & params) {
+    const auto & types = params.speculative.types;
+    return std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != types.end();
+}
+
+// measures models without data, contexts without memory
+struct io_meter {
+    const common_params  & base;
+    const common_io_wish & wish;
+
+    struct models {
+        llama_model_ptr main;
+        llama_model_ptr draft;
+        bool loaded = false;
+    } loaded[2]; // [experts_ram]
+
+    std::vector<ggml_backend_dev_t> devs;
+    int n_measured = 0;
+
+    models & load(bool experts_ram) {
+        models & m = loaded[experts_ram];
+        if (m.loaded) {
+            return m;
+        }
+        m.loaded = true;
+
+        common_io_sizes s;
+        s.experts_ram = experts_ram;
+        common_params params = base;
+        io_apply(params, s, wish);
+
+        auto mparams = common_model_params_to_llama(params);
+        mparams.no_alloc                    = true;
+        mparams.load_mode                   = LLAMA_LOAD_MODE_NONE;
+        mparams.progress_callback           = nullptr;
+        m.main.reset(common_model_load(params.model.get_paths(), mparams));
+        if (m.main && params.speculative.has_dft()) {
+            common_params params_dft = common_base_params_to_speculative(params);
+            auto mparams_dft = common_model_params_to_llama(params_dft);
+            mparams_dft.no_alloc          = true;
+            mparams_dft.load_mode         = LLAMA_LOAD_MODE_NONE;
+            mparams_dft.progress_callback = nullptr;
+            mparams_dft.model_main        = spec_mtp() ? m.main.get() : nullptr;
+            m.draft.reset(common_model_load(params_dft.model.get_paths(), mparams_dft));
+        }
+        if (m.main && devs.empty()) {
+            for (int i = 0; i < llama_model_n_devices(m.main.get()); i++) {
+                devs.push_back(llama_model_get_device(m.main.get(), i));
+            }
+        }
+        return m;
+    }
+
+    void reset() {
+        for (models & m : loaded) {
+            m.draft.reset();
+            m.main.reset();
+            m.loaded = false;
+        }
+        devs.clear();
+    }
+
+    bool spec_mtp() const {
+        return uses_mtp(base);
+    }
+
+    bool measure(const common_io_sizes & s, common_io_need & need) {
+        io_quiet quiet;
+        need = {};
+        n_measured++;
+        models & m = load(s.experts_ram);
+        if (!m.main) {
+            return false;
+        }
+        common_params params = base;
+        io_apply(params, s, wish);
+        need.gpus.resize(devs.size());
+        const llama_context * main = nullptr;
+
+        auto add = [&](const llama_context * ctx, bool with_model, bool shared_compute) {
+            for (const auto & [buft, mb] : llama_get_memory_breakdown(ctx)) {
+                if (ggml_backend_buft_is_host(buft)) {
+                    need.ram_weights += with_model ? (int64_t) mb.model : 0;
+                    need.ram_context += (int64_t) mb.context;
+                    need.ram_compute += (int64_t) mb.compute;
+                    continue;
+                }
+                const auto it = std::find(devs.begin(), devs.end(), ggml_backend_buft_get_device(buft));
+                if (it == devs.end()) {
+                    continue;
+                }
+                auto & g = need.gpus[it - devs.begin()];
+                g.model   += with_model ? (int64_t) mb.model : 0;
+                g.main    += with_model && ctx == main ? (int64_t) mb.model : 0;
+                g.context += (int64_t) mb.context;
+                g.compute  = shared_compute ? std::max(g.compute, (int64_t) mb.compute) : g.compute + (int64_t) mb.compute;
+            }
+        };
+
+        llama_context_ptr ctx(llama_init_from_model(m.main.get(), common_context_params_to_llama(params)));
+        if (!ctx) {
+            return false;
+        }
+        main = ctx.get();
+        add(main, true, false);
+        const llama_io_engine_info info = llama_get_io_engine_info(ctx.get());
+        for (size_t i = 0; i < devs.size(); i++) {
+            need.gpus[i].cache    = llama_get_moe_cache_size(ctx.get(), devs[i]);
+            need.gpus[i].context -= need.gpus[i].cache; // the library counts it there
+            need.gpus[i].lent     = llama_get_moe_cache_borrow_size(ctx.get(), devs[i]);
+        }
+        need.ram_weights        -= (int64_t) (info.expert_bytes + llama_model_lazy_size(m.main.get()));
+        need.experts             = (int64_t) info.expert_bytes;
+        if (!info.prefetch_prompt) {
+            // some graphs need room for one more expert tensor
+            for (auto & g : need.gpus) {
+                g.compute += (int64_t) info.expert_tensor;
+            }
+        }
+        need.expert_ram_min      = (int64_t) info.expert_ram_min;
+        need.why_kv_paging       = info.why_kv_paging;
+        need.why_prefetch_token  = info.why_prefetch_token;
+        need.why_prefetch_prompt = info.why_prefetch_prompt;
+        need.why_lookup_gpu      = info.why_lookup_device;
+
+        // the context of a draft model or a draft head
+        if (s.draft && (m.draft || spec_mtp())) {
+            common_params params_dft = common_base_params_to_speculative(params);
+            auto cparams_dft = common_context_params_to_llama(params_dft);
+            if (spec_mtp()) {
+                cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+            }
+            cparams_dft.n_rs_seq = 0;
+            cparams_dft.n_ctx    = llama_n_ctx(ctx.get());
+            llama_context_ptr ctx_dft(llama_init_from_model(m.draft ? m.draft.get() : m.main.get(), cparams_dft));
+            if (ctx_dft) {
+                // it uses the compute buffers of the main context
+                const bool shared = params.speculative.draft.ctx_paired && llama_get_compute_shareable(ctx.get()) && llama_get_compute_shareable(ctx_dft.get());
+                add(ctx_dft.get(), m.draft != nullptr, shared);
+            }
+        }
+        return true;
+    }
+};
+
+// leaves out the GPUs that this build has no code for
+bool io_skip_gpus(const io_meter & meter, common_params & params) {
+    std::vector<ggml_backend_dev_t> skipped;
+    const auto skip = [&](const llama_model * model, std::vector<ggml_backend_dev_t> & devices) {
+        std::vector<ggml_backend_dev_t> rest;
+        for (int i = 0; i < llama_model_n_devices(model); i++) {
+            ggml_backend_dev_t dev = llama_model_get_device(model, i);
+            auto * has_code = (bool (*)(ggml_backend_dev_t)) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_dev_has_code");
+            if (has_code == nullptr || has_code(dev)) {
+                rest.push_back(dev);
+            } else if (std::find(skipped.begin(), skipped.end(), dev) == skipped.end()) {
+                skipped.push_back(dev);
+                IO_WRN("%s (%s) is not used: this build has no code for it", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev));
+            }
+        }
+        if ((int) rest.size() == llama_model_n_devices(model)) {
+            return false;
+        }
+        rest.push_back(nullptr);
+        devices = rest;
+        return true;
+    };
+    const auto & m = meter.loaded[0];
+    auto & devices_dft = params.speculative.draft.devices;
+    skip(m.main.get(), params.devices);
+    if (m.draft && skip(m.draft.get(), devices_dft) && devices_dft.front() == nullptr) {
+        devices_dft.clear(); // the same as the main model
+    }
+    if (!skipped.empty() && !params.devices.empty() && params.mmproj_use_gpu && params.mmproj_device == nullptr) {
+        params.mmproj_device  = params.devices.front();
+        params.mmproj_use_gpu = params.mmproj_device != nullptr;
+    }
+    return !skipped.empty();
+}
+
+// what the PC has free
+common_io_pc io_find_pc(const common_params & params, const io_meter & meter, const common_io_need * loaded) {
+    common_io_pc pc;
+    pc.ram        = (int64_t) llama_get_memory_available();
+    pc.gpu_lookup = true;
+    for (size_t i = 0; i < meter.devs.size(); i++) {
+        ggml_backend_dev_t dev = meter.devs[i];
+        size_t free, total;
+        ggml_backend_dev_memory(dev, &free, &total); // the GPU libraries are loaded now and have taken their part
+        pc.gpus.push_back((int64_t) free + (loaded ? loaded->gpus[i].main : 0));
+        pc.margins.push_back((int64_t) params.fit_params_target[std::min(i, params.fit_params_target.size() - 1)]);
+        pc.gpu_shares_ram = pc.gpu_shares_ram || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU;
+        // other backends pin about half of the RAM at most
+        const std::string reg = ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev));
+        if ((reg != "CUDA" && reg != "ROCm") || ggml_backend_dev_host_buffer_type(dev) == nullptr) {
+            size_t ram_free, ram_total;
+            ggml_backend_dev_memory(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), &ram_free, &ram_total);
+            pc.two_queues = false;
+            pc.pinned     = false;
+            pc.pinned_max = std::max<int64_t>((int64_t) ram_total/2 - 2*GiB, 1);
+        }
+        pc.gpu_lookup = pc.gpu_lookup && reg == "CUDA";
+        IO_INF("%s: %s, %s of %s free%s", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev), size_str((int64_t) free).c_str(), size_str((int64_t) total).c_str(),
+            loaded ? " beside the model" : "");
+    }
+    return pc;
+}
+
+#if defined(__linux__)
+bool io_drive_ok(const std::string & path) {
+    const int fd = open(path.c_str(), O_RDONLY | O_DIRECT);
+    if (fd >= 0) {
+        close(fd);
+    }
+    return fd >= 0;
+}
+#else
+bool io_drive_ok(const std::string &) {
+    return false;
+}
+#endif
+
+} // namespace
+
+struct common_io_engine_state {
+    common_params   params; // as the user gave them
+    common_io_wish  wish;
+    common_io_model model;
+    common_io_pc    pc;
+};
+
+void common_io_engine_plan(common_params & params) {
+    auto & io = params.io_engine;
+    for (const auto & text : io.warnings) {
+        IO_WRN("%s", text.c_str());
+    }
+    io.warnings.clear();
+    if (!io.reveries || io.planned) {
+        return;
+    }
+    const int64_t t0 = ggml_time_us();
+
+    if (params.no_host) {
+        IO_WRN("%s", "--no-host is not used: reveries needs the experts in pinned memory, where the GPU can copy them from");
+        params.no_host = false;
+    }
+
+    static const common_params standard = common_params();
+    const auto & keep = params.moe_cache_fit_keep;
+    common_io_wish wish;
+    wish.n_ctx            = std::max(params.n_ctx, 0);
+    wish.n_batch          = keep.n_batch  || params.n_batch  != standard.n_batch  ? params.n_batch  : 0;
+    wish.n_ubatch         = keep.n_ubatch || params.n_ubatch != standard.n_ubatch ? params.n_ubatch : 0;
+    wish.cache            = (int64_t) params.moe_cache_size;
+    wish.placement        = params.n_gpu_layers != standard.n_gpu_layers || (!params.tensor_buft_overrides.empty() && params.tensor_buft_overrides[0].pattern != nullptr);
+    wish.load_mode        = keep.load_mode && params.load_mode != LLAMA_LOAD_MODE_AUTO;
+    wish.mapped           = params.load_mode == LLAMA_LOAD_MODE_MMAP || params.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK;
+    wish.no_lowering      = !params.fit_params;
+    wish.prompt_ram       = params.cache_ram_mib < 0 ? 8*GiB : params.cache_ram_mib*MiB;
+    wish.prompt_ram_given = params.cache_ram_mib != standard.cache_ram_mib;
+    wish.draft            = params.speculative.has_dft() || uses_mtp(params);
+    wish.io               = io;
+
+    if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+        IO_WRN("%s", "reveries does not work with --split-mode tensor, genesis is used");
+        io = {};
+        return;
+    }
+
+    io_meter meter = { params, wish, {}, {}, 0 };
+    common_io_need need;
+    common_io_sizes first;
+    first.n_ctx    = 512;
+    first.n_ubatch = 512;
+    if (!meter.measure(first, need)) {
+        return; // loading the model gives the error message
+    }
+    if (io_skip_gpus(meter, params)) {
+        meter.reset();
+        if (!meter.measure(first, need)) {
+            return;
+        }
+    }
+    const llama_model * model = meter.loaded[0].main.get();
+
+    common_io_model facts;
+    const uint32_t n_streams = params.kv_unified ? 1 : std::max(params.n_parallel, 1);
+    facts.n_expert    = llama_model_n_expert(model);
+    facts.n_ctx_train = (uint32_t) std::min<uint64_t>((uint64_t) llama_model_n_ctx_train(model)*n_streams, UINT32_MAX);
+    facts.n_ctx_min   = (uint32_t) std::min<uint64_t>((uint64_t) std::max(params.fit_params_min_ctx, 256)*n_streams, UINT32_MAX);
+
+    common_io_pc pc = io_find_pc(params, meter, nullptr);
+    pc.drive = pc.gpus.size() == 1;
+    for (const auto & path : params.model.get_paths()) {
+        pc.drive = pc.drive && io_drive_ok(path);
+    }
+
+    const common_io_plan plan = common_io_engine_decide(wish, pc, facts, [&](const common_io_sizes & s, common_io_need & n) { return meter.measure(s, n); });
+
+    io.state                = std::make_shared<common_io_engine_state>(common_io_engine_state { params, wish, facts, pc });
+    io.planned              = true;
+    io.lowering             = params.fit_params;
+    io.must_kv_paging       = io.kv_paging       == COMMON_IO_ON;
+    io.must_prefetch_token  = io.prefetch_token  == COMMON_IO_ON;
+    io.must_prefetch_prompt = io.prefetch_prompt == COMMON_IO_ON;
+    io.idle                 = plan.idle;
+    io.why_kv_paging        = plan.why_kv_paging;
+    io.why_prefetch_token   = plan.why_prefetch_token;
+    io.why_prefetch_prompt  = plan.why_prefetch_prompt;
+    if (plan.idle.empty()) {
+        io_apply(params, plan.sizes, wish);
+        params.fit_params    = false; // the sizes are chosen, also those of --moe-cache-fit
+        params.moe_cache_fit = false;
+        params.cache_ram_mib = params.cache_ram_mib == 0 ? 0 : (int32_t) (plan.sizes.prompt_ram/MiB);
+        if (plan.sizes.mapped) {
+            params.load_mode = LLAMA_LOAD_MODE_MMAP;
+        } else if (!wish.load_mode) {
+            // without direct I/O the next start is fast
+            params.load_mode = plan.sizes.direct_io ? LLAMA_LOAD_MODE_DIRECT_IO : LLAMA_LOAD_MODE_NONE;
+        }
+    } else {
+        params.moe_cache_size = (size_t) plan.sizes.cache;
+        io.kv_paging          = COMMON_IO_OFF;
+        io.prefetch_token     = COMMON_IO_OFF;
+        io.prefetch_prompt    = COMMON_IO_OFF;
+        io.lookup_gpu         = COMMON_IO_OFF;
+        io.expert_ram         = 0;
+        if (plan.reset) {
+            params.n_ctx        = 0;
+            params.n_ubatch     = standard.n_ubatch;
+            params.n_gpu_layers = standard.n_gpu_layers;
+            params.fit_params   = true;
+            std::fill(params.tensor_buft_overrides.begin(), params.tensor_buft_overrides.end(), llama_model_tensor_buft_override { nullptr, nullptr });
+        }
+    }
+    for (const auto & text : plan.warnings) {
+        IO_WRN("%s", text.c_str());
+    }
+    LOG_TRC("io-engine: the plan took %.1f s, %d contexts were measured\n", (ggml_time_us() - t0)/1e6, meter.n_measured);
+    for (size_t i = 0; i < plan.need.gpus.size(); i++) {
+        const auto & g = plan.need.gpus[i];
+        LOG_TRC("io-engine: planned for %s with the draft context: model %" PRId64 " MiB, context %" PRId64 ", compute buffers %" PRId64 ", expert cache %" PRId64 "\n", ggml_backend_dev_name(meter.devs[i]),
+            g.model/MiB, g.context/MiB, g.compute/MiB, plan.sizes.cache/MiB);
+    }
+}
+
+bool common_io_engine_retry_model(common_params & params) {
+    auto & io = params.io_engine;
+    if (!io.reveries || !io.planned || !io.lowering || !io.idle.empty() || params.load_mode == LLAMA_LOAD_MODE_MMAP) {
+        return false;
+    }
+    IO_WRN("%s", "the model could not be loaded into pinned memory, trying again with a mapped file (--load-mode mmap): reading prompts is slower then");
+    params.load_mode       = LLAMA_LOAD_MODE_MMAP;
+    io.prefetch_prompt     = COMMON_IO_OFF;
+    io.why_prefetch_prompt = "the experts are not in pinned memory";
+    return true;
+}
+
+bool common_io_engine_retry_context(common_params & params, llama_context_params & cparams) {
+    auto & io = params.io_engine;
+    if (!io.reveries || !io.planned || !io.lowering || !io.idle.empty()) {
+        return false;
+    }
+    if (io.state && io.n_retry++ < 3) {
+        // GPU memory is missing: plan again
+        const auto & st = *io.state;
+        IO_WRN("%s", "the context could not be created, its sizes are chosen again");
+        io_meter meter = { st.params, st.wish, {}, {}, 0 };
+        common_io_sizes first;
+        first.n_ctx       = 512;
+        first.n_ubatch    = 512;
+        first.experts_ram = true;
+        common_io_need need;
+        if (meter.measure(first, need)) {
+            common_io_pc pc = io_find_pc(st.params, meter, &need);
+            pc.ram   = st.pc.ram; // the experts are in there by now
+            pc.drive = st.pc.drive;
+            const common_io_plan plan = common_io_engine_decide(st.wish, pc, st.model, [&](const common_io_sizes & s, common_io_need & n) { return meter.measure(s, n); });
+            if (plan.idle.empty()) {
+                const int64_t expert_ram = io.expert_ram;
+                io_apply(params, plan.sizes, st.wish);
+                io.expert_ram          = expert_ram;
+                io.why_prefetch_prompt = plan.why_prefetch_prompt;
+                if (params.load_mode == LLAMA_LOAD_MODE_MMAP && expert_ram == 0) {
+                    io.prefetch_prompt = COMMON_IO_OFF;
+                }
+                for (const auto & text : plan.warnings) {
+                    IO_WRN("%s", text.c_str());
+                }
+                cparams.n_ctx          = params.n_ctx;
+                cparams.n_batch        = params.n_batch;
+                cparams.n_ubatch       = params.n_ubatch;
+                cparams.moe_cache_size = params.moe_cache_size;
+                cparams.io_engine      = common_io_engine_to_llama(io);
+                return true;
+            }
+        }
+    }
+    std::string what;
+    if (params.moe_cache_size > (size_t) 512*MiB) {
+        params.moe_cache_size = std::max<size_t>(params.moe_cache_size/2, (size_t) 256*MiB);
+        what = string_format("--moe-cache-mib %zu", params.moe_cache_size/MiB);
+    } else if (io.prefetch_prompt != COMMON_IO_OFF) {
+        io.prefetch_prompt     = COMMON_IO_OFF;
+        io.why_prefetch_prompt = "two layers of experts do not fit in the GPU memory beside the rest";
+        what = "prefetch-prompt=off";
+    } else if (params.n_ubatch > 512) {
+        params.n_ubatch /= 2;
+        what = string_format("--ubatch-size %d", params.n_ubatch);
+    } else if (params.n_ctx > 8192) {
+        params.n_ctx /= 2;
+        what = string_format("--ctx-size %d", params.n_ctx);
+    } else {
+        return false;
+    }
+    IO_WRN("the context could not be created, trying again with %s", what.c_str());
+    cparams.n_ctx          = params.n_ctx;
+    cparams.n_ubatch       = params.n_ubatch;
+    cparams.moe_cache_size = params.moe_cache_size;
+    cparams.io_engine      = common_io_engine_to_llama(io);
+    return true;
+}
+
+void common_io_engine_report(const common_params & params, const llama_context * ctx) {
+    const auto & io = params.io_engine;
+    if (!io.reveries) {
+        return;
+    }
+    if (!io.idle.empty()) {
+        IO_INF("reveries has nothing to move: %s", io.idle.c_str());
+        return;
+    }
+    const llama_io_engine_info info = llama_get_io_engine_info(ctx);
+    int64_t kv_ram = 0;
+    for (const auto & [buft, mb] : llama_get_memory_breakdown(ctx)) {
+        kv_ram += ggml_backend_buft_is_host(buft) ? (int64_t) mb.context : 0;
+    }
+    int64_t lent = 0;
+    int64_t cache = 0;
+    const llama_model * model = llama_get_model(ctx);
+    for (int i = 0; i < llama_model_n_devices(model); i++) {
+        lent  += (int64_t) llama_get_moe_cache_borrow_size(ctx, llama_model_get_device(model, i));
+        cache += (int64_t) llama_get_moe_cache_size(ctx, llama_model_get_device(model, i));
+    }
+
+    // a part that was planned can still fail
+    auto line = [](const char * name, bool on, const std::string & text, const std::string & why_plan, const std::string & why_now, bool must) {
+        if (on) {
+            IO_INF("  %-16s on%s", name, text.empty() ? "" : (", " + text).c_str());
+        } else if (!why_now.empty() && must) {
+            IO_WRN("  %-16s off: %s", name, why_now.c_str());
+        } else if (!why_now.empty()) {
+            IO_INF("  %-16s off: %s", name, why_now.c_str());
+        } else {
+            IO_INF("  %-16s off: %s", name, why_plan.empty() ? "switched off" : why_plan.c_str());
+        }
+    };
+    IO_INF("%s", "reveries runs:");
+    IO_INF("  %-16s %s, the most used ones in %s of GPU memory%s", "experts", size_str((int64_t) info.expert_bytes).c_str(), size_str(cache).c_str(),
+        lent > 0 ? (", and in " + size_str(lent) + " of the compute buffer while writing").c_str() : "");
+    if (io.expert_ram > 0) {
+        if (info.expert_ram > 0) {
+            const int64_t ram = (int64_t) info.expert_ram;
+            IO_INF("  %-16s %s", "expert-ram", ram < (int64_t) info.expert_bytes ? (size_str(ram) + ", the others are read from the drive").c_str() : "all");
+        } else {
+            IO_WRN("  %-16s the system keeps in RAM what fits: %s", "expert-ram", info.why_expert_ram.c_str());
+        }
+    } else {
+        IO_INF("  %-16s %s", "expert-ram", params.load_mode == LLAMA_LOAD_MODE_MMAP ? "the system keeps in RAM what fits" : "all");
+    }
+    line("prefetch-token",  info.prefetch_token,  "", io.why_prefetch_token, info.why_prefetch_token, io.must_prefetch_token);
+    line("prefetch-prompt", info.prefetch_prompt, string_format("%s at a time, batches of %u tokens", io.two_layers ? "two layers" : "one layer", llama_n_ubatch(ctx)), io.why_prefetch_prompt, info.why_prefetch_prompt, io.must_prefetch_prompt);
+    line("kv-paging",       info.kv_paging, string_format("room for %u tokens, %s of it in RAM", llama_n_ctx(ctx), size_str(kv_ram).c_str()), io.why_kv_paging, info.why_kv_paging, io.must_kv_paging);
+    IO_INF("  %-16s %s", "lookup", info.lookup_device ? "gpu" : "cpu");
+    IO_INF("same as: --io-engine %s --ctx-size %u --batch-size %u --ubatch-size %u --moe-cache-mib %zu --load-mode %s --cache-ram %d", common_io_engine_str(io).c_str(),
+        llama_n_ctx(ctx), llama_n_batch(ctx), llama_n_ubatch(ctx), params.moe_cache_size/MiB, llama_load_mode_name(params.load_mode), params.cache_ram_mib);
+}
