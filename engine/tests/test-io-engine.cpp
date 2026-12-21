@@ -229,11 +229,11 @@ static void check_plan(const common_io_wish & wish, const common_io_pc & pc, fak
         CHECK(asked != COMMON_IO_ON  ||  on || mentions(plan.warnings, name), "%s, %s", name, info.c_str());
     }
     CHECK(!wish.draft || s.draft || mentions(plan.warnings, "draft model"), "%s", info.c_str());
-    CHECK(!s.one_tensor || (s.prefetch_prompt && !s.two_layers && mentions(plan.warnings, "one expert tensor at a time")), "%s", info.c_str());
+    CHECK(!s.one_tensor || (s.prefetch_prompt && !s.two_layers), "%s", info.c_str());
     // nothing given: no warning, except what makes it slower
-    if (s.draft && !s.one_tensor && wish.n_ctx == 0 && wish.n_ubatch == 0 && wish.cache == 0 && !wish.load_mode && !wish.prompt_ram_given && wish.io.kv_paging != COMMON_IO_ON && wish.io.prefetch_token != COMMON_IO_ON &&
+    if (s.draft && wish.n_ctx == 0 && wish.n_ubatch == 0 && wish.cache == 0 && !wish.load_mode && !wish.prompt_ram_given && wish.io.kv_paging != COMMON_IO_ON && wish.io.prefetch_token != COMMON_IO_ON &&
             wish.io.prefetch_prompt != COMMON_IO_ON && wish.io.lookup_gpu != COMMON_IO_ON && wish.io.expert_ram < 0) {
-        CHECK(plan.warnings.empty(), "%s", info.c_str());
+        CHECK(plan.warnings.empty() || (s.one_tensor && plan.warnings.size() == 1 && mentions(plan.warnings, "a layer of experts does not fit")), "%s", info.c_str());
     }
 }
 
@@ -284,11 +284,21 @@ static void test_known() {
         const auto plan = decide(open, pc, f);
         CHECK(plan.idle.empty() && plan.sizes.prefetch_prompt && plan.sizes.one_tensor && !plan.sizes.two_layers && plan.sizes.cache >= 256*MiB && mentions(plan.warnings, "one expert tensor at a time"),
             "ubatch %u, cache %" PRId64 ", idle '%s' %s", plan.sizes.n_ubatch, plan.sizes.cache/MiB, plan.idle.c_str(), join(plan.warnings).c_str());
-        // a GPU with room for a layer does not use it
-        pc.gpus = { 9500*MiB };
-        fake g { nano, pc };
-        const auto layer = decide(open, pc, g);
-        CHECK(layer.idle.empty() && layer.sizes.prefetch_prompt && !layer.sizes.one_tensor && !mentions(layer.warnings, "one expert tensor"), "%s", join(layer.warnings).c_str());
+        // where a layer needs a smaller context or batch, it wins
+        for (const int64_t mib : { 9000, 9300 }) {
+            pc.gpus = { mib*MiB };
+            fake g { nano, pc };
+            const auto tensor = decide(open, pc, g);
+            CHECK(tensor.idle.empty() && tensor.sizes.one_tensor && tensor.sizes.n_ctx == 262144 && tensor.sizes.n_ubatch >= (mib == 9300 ? 4096u : 2048u) && tensor.warnings.empty(),
+                "%" PRId64 " MiB: ctx %u, ubatch %u %s", mib, tensor.sizes.n_ctx, tensor.sizes.n_ubatch, join(tensor.warnings).c_str());
+        }
+        // not over a layer with the largest batches, or two layers
+        for (const int64_t mib : { 11000, 12500 }) {
+            pc.gpus = { mib*MiB };
+            fake g { nano, pc };
+            const auto layer = decide(open, pc, g);
+            CHECK(layer.idle.empty() && layer.sizes.prefetch_prompt && !layer.sizes.one_tensor && layer.sizes.two_layers == (mib == 12500) && layer.warnings.empty(), "%" PRId64 " MiB: %s", mib, join(layer.warnings).c_str());
+        }
         // not without prefetch-prompt, nor if a tensor does not fit
         pc.gpus = { 7900*MiB };
         common_io_wish w = open;
@@ -300,6 +310,37 @@ static void test_known() {
         fake k { nano, pc };
         const auto small = decide(open, pc, k);
         CHECK(!small.idle.empty() && !small.sizes.one_tensor, "%s", join(small.warnings).c_str());
+    }
+    for (const fake_model & m : { models[0], models[1] }) {
+        for (const bool draft : { false, true }) {
+            // more GPU memory never gives less draft, context, batch
+            common_io_pc pc;
+            pc.ram = 58*GiB;
+            common_io_wish w = open;
+            w.draft = draft;
+            common_io_sizes last;
+            bool any = false;
+            for (int64_t mib = 4000; mib <= 16000; mib += 50) {
+                pc.gpus = { mib*MiB };
+                fake f { m, pc };
+                f.has_draft = draft;
+                const auto plan = decide(w, pc, f);
+                const auto & s = plan.sizes;
+                const std::string info = std::string(m.name) + (draft ? " with a draft model, " : ", ") + std::to_string(mib) + " MiB: ctx " + std::to_string(s.n_ctx) + ", ubatch " + std::to_string(s.n_ubatch) +
+                    ", draft " + std::to_string(s.draft) + " after ctx " + std::to_string(last.n_ctx) + ", ubatch " + std::to_string(last.n_ubatch) + ", draft " + std::to_string(last.draft) + " " + join(plan.warnings);
+                if (!plan.idle.empty()) {
+                    CHECK(!any, "%s", info.c_str());
+                    continue;
+                }
+                if (any) {
+                    CHECK(s.draft || !last.draft, "%s", info.c_str());
+                    CHECK(s.draft != last.draft || s.n_ctx >= last.n_ctx, "%s", info.c_str());
+                    CHECK(s.draft != last.draft || s.n_ctx != last.n_ctx || s.two_layers || s.n_ubatch >= last.n_ubatch, "%s", info.c_str());
+                }
+                last = s;
+                any  = true;
+            }
+        }
     }
     {
         // not enough RAM for all the experts
@@ -345,7 +386,7 @@ static void test_known() {
 }
 
 static void test_pseudo_moe() {
-    const fake_model mixtral = { "mixtral", { 8, 32768, 4096, 2 }, 2000*MiB, 86000*MiB, 10750*MiB, 128.0, 0, 0, false, false, 22000*MiB };
+    const fake_model mixtral = { "mixtral", { 8, 32768, 4096, 2 }, 2000*MiB, 86000*MiB, 10750*MiB, 128.0, 0, 0, false, false, 22000*MiB, 3 };
     common_io_pc pc;
     pc.gpus = { 16092*MiB };
     pc.ram  = 58*GiB;
