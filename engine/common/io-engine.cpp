@@ -1459,11 +1459,13 @@ void common_io_engine_tune(common_params & params, llama_context * ctx) {
     // one token at a time, as while writing
     llama_memory_t mem = llama_get_memory(ctx);
     llama_pos pos = 0;
+    double cpu_ms = 0.0; // of the last step, without the wait for the GPU
     auto step = [&]() {
         common_batch batch(ctx);
         batch.add(tokens[pos % tokens.size()], pos, 0, true);
         const int64_t t0 = ggml_time_us();
         const int32_t ret = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        cpu_ms = (ggml_time_us() - t0)/1000.0;
         llama_synchronize(ctx);
         pos++;
         return ret == 0 ? (ggml_time_us() - t0)/1000.0 : -1.0;
@@ -1473,32 +1475,98 @@ void common_io_engine_tune(common_params & params, llama_context * ctx) {
         return v.empty() ? 0.0 : v[v.size()/2];
     };
 
+    // bytes moved to and from swap so far, -1 if unknown
+    auto swapped = []() {
+        int64_t res = -1;
+#if defined(__linux__)
+        if (FILE * f = fopen("/proc/vmstat", "r")) {
+            char name[64];
+            long long n;
+            res = 0;
+            while (fscanf(f, "%63s %lld", name, &n) == 2) {
+                res += strcmp(name, "pswpin") == 0 || strcmp(name, "pswpout") == 0 ? n*sysconf(_SC_PAGESIZE) : 0;
+            }
+            fclose(f);
+        }
+#endif
+        return res;
+    };
+
+    // this process in RAM and in swap, for the debug log
+    auto own_ram = []() {
+        std::string res;
+#if defined(__linux__)
+        if (FILE * f = fopen("/proc/self/status", "r")) {
+            char line[256];
+            while (fgets(line, sizeof(line), f)) {
+                long long kb;
+                if (sscanf(line, "VmRSS: %lld", &kb) == 1 || sscanf(line, "VmSwap: %lld", &kb) == 1) {
+                    res += string_format("%s%.0f MiB", res.empty() ? "in RAM " : ", in swap ", kb/1024.0);
+                }
+            }
+            fclose(f);
+        }
+#endif
+        return res;
+    };
+
     const int64_t t_start = ggml_time_us();
-    constexpr int n_warm = 12, n_round = 3, n_block = 8, n_drop = 2;
+    constexpr int n_warm = 12, n_steady = 4, n_round = 3, n_block = 8, n_drop = 2;
+    std::string warm_text;
     if (skip.empty()) {
         llama_memory_clear(mem, true);
+        // until steady: Linux may still be swapping after loading
+        const int64_t swap_start = swapped();
         std::vector<double> warm;
-        for (int i = 0; i < n_warm && skip.empty(); i++) {
+        std::vector<double> last;
+        while (skip.empty()) {
             const double ms = step();
             if (ms < 0.0) {
                 skip = "a decode failed";
+                break;
             }
             warm.push_back(ms);
+            last.assign(warm.end() - std::min<size_t>(warm.size(), n_steady), warm.end());
+            const double m = median(last);
+            if ((int) warm.size() >= n_warm && std::all_of(last.begin(), last.end(), [&](double x) { return x < 1.5*m; })) {
+                break;
+            }
+            if (ggml_time_us() - t_start > 30*1000*1000) {
+                skip = string_format("the first %zu tokens took %.0f s, the PC is busy", warm.size(), (ggml_time_us() - t_start)/1e6);
+            }
         }
-        if (skip.empty() && median(warm) > 250.0) {
-            skip = string_format("a token takes %.0f ms", median(warm));
+        const int64_t swap_end = swapped();
+        const double  swap_mib = swap_start >= 0 && swap_end > swap_start ? (double) (swap_end - swap_start)/MiB : 0.0;
+        warm_text = string_format("warm-up %zu tokens in %.1f s%s", warm.size(), (ggml_time_us() - t_start)/1e6,
+            swap_mib >= 64.0 ? string_format(", Linux moved %.0f MiB to and from swap meanwhile", swap_mib).c_str() : "");
+        if (skip.empty() && median(last) > 250.0) {
+            skip = string_format("a token takes %.0f ms", median(last));
         }
-        // in turns, so the cache filling up counts for all
+        // n tokens with choice c, the first n_skip not counted
+        auto block = [&](choice & c, int n, int n_skip) {
+            const int64_t t_set = ggml_time_us();
+            set(c);
+            const double set_ms = (ggml_time_us() - t_set)/1000.0;
+            std::string times;
+            for (int i = 0; i < n && skip.empty(); i++) {
+                const double ms = step();
+                times += string_format(" %.0f", ms) + (ms > 2*cpu_ms && ms > 100.0 ? string_format("(cpu %.0f)", cpu_ms) : ms > 100.0 ? "(cpu)" : "");
+                if (ms < 0.0) {
+                    skip = "a decode failed";
+                } else if (i >= n_skip) {
+                    c.ms.push_back(ms);
+                }
+            }
+            LOG_DBG("io-engine: trial %s: switch %.0f ms, tokens%s ms, %s, swap of the PC %.0f MiB\n", c.name.c_str(), set_ms, times.c_str(),
+                own_ram().c_str(), swapped()/(double) MiB);
+        };
+        // in turns; the other lookup side gets one long block
         for (int r = 0; r < n_round && skip.empty(); r++) {
             for (auto & c : choices) {
-                set(c);
-                for (int i = 0; i < n_block && skip.empty(); i++) {
-                    const double ms = step();
-                    if (ms < 0.0) {
-                        skip = "a decode failed";
-                    } else if (i >= n_drop) {
-                        c.ms.push_back(ms);
-                    }
+                if (c.gpu == choices[0].gpu) {
+                    block(c, n_block, n_drop);
+                } else if (r == n_round/2) {
+                    block(c, n_round*(n_block - n_drop) + n_drop + 1, n_drop + 1);
                 }
             }
         }
@@ -1517,9 +1585,9 @@ void common_io_engine_tune(common_params & params, llama_context * ctx) {
                 best = i;
             }
         }
-        IO_INF("tried for %.1f s, ms per token: %s", (ggml_time_us() - t_start)/1e6, list.c_str());
+        IO_INF("tried for %.1f s (%s), ms per token: %s", (ggml_time_us() - t_start)/1e6, warm_text.c_str(), list.c_str());
     } else {
-        IO_INF("no trial (%s), %s is used", skip.c_str(), choices[0].name.c_str());
+        IO_INF("no trial (%s%s), %s is used", skip.c_str(), warm_text.empty() ? "" : ("; " + warm_text).c_str(), choices[0].name.c_str());
     }
     set(choices[best]);
     if (skip.empty()) {
