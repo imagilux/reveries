@@ -4,7 +4,7 @@
 
 - The experts stay in RAM, or partly on the SSD. The GPU caches the ones used most.
 - Missing experts are copied ahead, while the GPU is still computing.
-- The KV cache can stay in RAM too, if the model has sparse attention with an index.
+- The KV cache can stay in RAM too, if the model has sparse attention with an index, and partly on the SSD for chats that are longer than the RAM holds.
 - At the start, the engine checks your GPU, RAM and model, and picks sizes that fit.
 
 Example: Mistral 5 Nano (53 GB) on an RX 9070 XT (16 GB) writes 55 tokens per second, or 64 with its draft head. It has room for up to 262,144 tokens, depending on your free RAM. Plain llama.cpp with default settings writes 30 and has room for 4,096.

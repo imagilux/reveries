@@ -21,6 +21,8 @@
 
 #if defined(__linux__)
 #include <fcntl.h>
+#include <linux/magic.h>
+#include <sys/statfs.h>
 #include <unistd.h>
 #endif
 
@@ -110,6 +112,28 @@ static const io_option io_options[] = {
             return true;
         },
         [](const common_params_io_engine & io) { return std::to_string(io.kv_pool); },
+    },
+    {
+        "kv-ram", "auto|all|SIZE",
+        "RAM for the entries of the KV cache with kv-paging, e.g. 4G. the others are in a file on the drive (kv-dir), long chats write slower. auto: all, or what fits if a given --ctx-size does not",
+        [](common_params_io_engine & io, const std::string & v) {
+            const std::string l = lower(v);
+            const int64_t size = l == "auto" ? -1 : l == "all" ? 0 : parse_size(v);
+            if (size < 0 && l != "auto") {
+                return false;
+            }
+            io.kv_ram = size;
+            return true;
+        },
+        [](const common_params_io_engine & io) {
+            return io.kv_ram < 0 ? std::string("auto") : io.kv_ram == 0 ? std::string("all") : std::to_string(io.kv_ram/MiB) + "M";
+        },
+    },
+    {
+        "kv-dir", "PATH",
+        "the folder of that file, on a drive (default: /var/tmp)",
+        [](common_params_io_engine & io, const std::string & v) { io.kv_dir = v; return !v.empty(); },
+        [](const common_params_io_engine & io) { return io.kv_dir; },
     },
     {
         "prefetch-token", "auto|on|off",
@@ -330,6 +354,8 @@ llama_io_engine_params common_io_engine_to_llama(const common_params_io_engine &
     res.prefetch_prompt_min = io.two_layers && !io.one_tensor ? res.prefetch_prompt_min : 0;
     res.prefetch_prompt_tensor = io.prefetch_prompt != COMMON_IO_OFF && io.one_tensor;
     res.kv_pool         = io.kv_pool;
+    res.kv_ram          = (float) io.kv_share;
+    res.kv_dir          = io.kv_dir.empty() ? nullptr : io.kv_dir.c_str();
     res.expert_ram      = (size_t) std::max<int64_t>(io.expert_ram, 0);
     res.expert_heat     = io.expert_heat.empty() ? nullptr : io.expert_heat.c_str();
     return res;
@@ -364,7 +390,7 @@ struct io_planner {
     std::map<std::vector<int64_t>, std::pair<bool, common_io_need>> known = {};
 
     bool look(const common_io_sizes & s, common_io_need & n) {
-        const auto [it, is_new] = known.try_emplace({ s.n_ctx, s.n_ubatch, s.cache, s.experts_ram, s.draft, s.kv_paging, s.prefetch_token, s.prefetch_prompt, s.two_layers, s.one_tensor, s.lookup_gpu });
+        const auto [it, is_new] = known.try_emplace({ s.n_ctx, s.n_ubatch, s.cache, s.experts_ram, s.draft, s.kv_paging, s.prefetch_token, s.prefetch_prompt, s.two_layers, s.one_tensor, s.lookup_gpu, std::llround(s.kv_share*1e6) });
         if (is_new) {
             it->second.first = measure(s, it->second.second);
             const auto & m = it->second.second;
@@ -721,6 +747,56 @@ struct io_planner {
         return ok;
     }
 
+    // KV rows in a file: asked bytes in RAM, or what fits
+    void choose_kv_file(int64_t asked) {
+        auto & s = plan.sizes;
+        const std::string dir = wish.io.kv_dir.empty() ? "/var/tmp" : wish.io.kv_dir;
+        const double all = (double) need.ram_context; // all the rows in RAM, and a little more
+        if (asked > 0 && (double) asked >= all) {
+            return;
+        }
+        std::string why;
+        if (pc.kv_drive < 0) {
+            why = pc.kv_why.empty() ? "it needs a folder on a drive (kv-dir)" : pc.kv_why;
+        } else if (all <= 0.0) {
+            why = "the KV cache is not in RAM";
+        } else if ((double) pc.kv_drive < all + GiB) {
+            why = dir + " has " + size_str(pc.kv_drive) + " free, the file needs " + size_str((int64_t) all);
+        }
+        if (!why.empty()) {
+            if (asked > 0) {
+                warn("kv-ram=" + size_str(asked) + " is not possible: " + why);
+            }
+            return;
+        }
+        const double share = asked > 0 ? (double) asked/all : 1.0 - (double) (ram_rest(need) + ram_reserve/2 - pc.ram)/all;
+        if (share >= 1.0) {
+            return;
+        }
+        common_io_sizes t = s;
+        common_io_need  n;
+        t.kv_share = std::max(share, 0.01); // the KV cache keeps at least what one step needs
+        if (!look(t, n)) {
+            return;
+        }
+        // without kv-ram only if all fits: map, staging take some
+        const auto over = [&]() { return ram_rest(n) + ram_reserve/2 - pc.ram; };
+        if (asked == 0 && over() > 0 && t.kv_share > 0.01) {
+            t.kv_share = std::max(t.kv_share - 1.5*(double) over()/all, 0.01);
+            if (!look(t, n)) {
+                return;
+            }
+        }
+        if (asked == 0 && over() > 0) {
+            return;
+        }
+        s    = t;
+        need = n;
+        if (asked == 0) {
+            warn("the KV cache does not fit in the RAM: " + size_str((int64_t) (t.kv_share*all)) + " of it stays there, the rest goes to a file in " + dir + ", long chats write slower");
+        }
+    }
+
     // where the experts go, and the RAM for the prompts
     void choose_ram() {
         auto & s = plan.sizes;
@@ -844,18 +920,27 @@ struct io_planner {
         auto ram_full = [&]() {
             return pc.ram > 0 && !wish.no_lowering && ram_rest(need) + ram_reserve/2 > pc.ram;
         };
+        // kv-ram: the other rows of the KV cache in a file
+        const bool kv_asked = wish.io.kv_ram > 0;
+        if (s.kv_paging && kv_asked) {
+            choose_kv_file(wish.io.kv_ram);
+        }
         if (s.kv_paging && ram_full()) {
             // the KV cache can still fit on the GPU
             common_io_sizes other = s;
             common_io_need  n;
             other.kv_paging = false;
-            if (look(other, n) && room(n, false) >= cache_min) {
+            if (!kv_asked && look(other, n) && room(n, false) >= cache_min) {
                 s    = other;
                 need = n;
                 plan.why_kv_paging = "the KV cache does not fit in the RAM, but in the GPU memory";
                 if (wish.io.kv_paging == COMMON_IO_ON) {
                     warn("kv-paging=on is not possible: " + plan.why_kv_paging);
                 }
+            }
+            // a given context stays, part of the KV cache to a file
+            if (s.kv_paging && ram_full() && wish.n_ctx > 0 && wish.io.kv_ram < 0) {
+                choose_kv_file(0);
             }
             while (ram_full() && s.n_ctx/2 >= std::min(model.n_ctx_min, model.n_ctx_train)) {
                 s.n_ctx /= 2;
@@ -1039,6 +1124,7 @@ void io_apply(common_params & params, const common_io_sizes & s, const common_io
     io.prefetch_prompt = s.prefetch_prompt ? COMMON_IO_ON : COMMON_IO_OFF;
     io.two_layers      = s.two_layers;
     io.one_tensor      = s.one_tensor;
+    io.kv_share        = s.kv_paging ? s.kv_share : 0.0;
     io.lookup_gpu      = s.lookup_gpu      ? COMMON_IO_ON : COMMON_IO_OFF;
     io.lookup_both     = s.lookup_gpu && s.prefetch_token;
     io.expert_ram      = s.expert_ram;
@@ -1261,9 +1347,31 @@ bool io_drive_ok(const std::string & path) {
     }
     return fd >= 0;
 }
+// free bytes for a KV file in dir, -1 if not on a drive
+int64_t io_kv_drive(const std::string & dir, std::string & why) {
+    struct statfs st;
+    if (statfs(dir.c_str(), &st) != 0) {
+        why = dir + ": " + strerror(errno) + " (kv-dir)";
+        return -1;
+    }
+    if (st.f_type == TMPFS_MAGIC || st.f_type == RAMFS_MAGIC) {
+        why = dir + " is in RAM (kv-dir)";
+        return -1;
+    }
+    if (access(dir.c_str(), W_OK) != 0) {
+        why = dir + " cannot be written (kv-dir)";
+        return -1;
+    }
+    return (int64_t) st.f_bavail*(int64_t) st.f_bsize;
+}
 #else
 bool io_drive_ok(const std::string &) {
     return false;
+}
+
+int64_t io_kv_drive(const std::string &, std::string & why) {
+    why = "it needs Linux";
+    return -1;
 }
 #endif
 
@@ -1355,6 +1463,10 @@ void common_io_engine_plan(common_params & params) {
     for (const auto & path : params.model.get_paths()) {
         pc.drive = pc.drive && io_drive_ok(path);
     }
+    pc.kv_drive = pc.gpus.size() == 1 ? io_kv_drive(io.kv_dir.empty() ? "/var/tmp" : io.kv_dir, pc.kv_why) : -1;
+    if (pc.gpus.size() != 1) {
+        pc.kv_why = "it needs one GPU";
+    }
 
     const common_io_plan plan = common_io_engine_decide(wish, pc, facts, [&](const common_io_sizes & s, common_io_need & n) { return meter.measure(s, n); });
 
@@ -1434,8 +1546,10 @@ bool common_io_engine_retry_context(common_params & params, llama_context_params
         common_io_need need;
         if (meter.measure(first, need)) {
             common_io_pc pc = io_find_pc(st.params, meter, &need);
-            pc.ram   = st.pc.ram; // the experts are in there by now
-            pc.drive = st.pc.drive;
+            pc.ram      = st.pc.ram; // the experts are in there by now
+            pc.drive    = st.pc.drive;
+            pc.kv_drive = st.pc.kv_drive;
+            pc.kv_why   = st.pc.kv_why;
             const common_io_plan plan = common_io_engine_decide(st.wish, pc, st.model, [&](const common_io_sizes & s, common_io_need & n) { return meter.measure(s, n); });
             if (plan.idle.empty()) {
                 const int64_t expert_ram = io.expert_ram;
@@ -1538,7 +1652,8 @@ void common_io_engine_report(const common_params & params, const llama_context *
     }
     line("prefetch-token",  info.prefetch_token,  early, io.why_prefetch_token, info.why_prefetch_token, io.must_prefetch_token);
     line("prefetch-prompt", info.prefetch_prompt, string_format("%s at a time, batches of %u tokens", io.one_tensor ? "one expert tensor" : io.two_layers ? "two layers" : "one layer", llama_n_ubatch(ctx)), io.why_prefetch_prompt, info.why_prefetch_prompt, io.must_prefetch_prompt);
-    line("kv-paging",       info.kv_paging, string_format("room for %u tokens, %s of it in RAM", llama_n_ctx(ctx), size_str(kv_ram).c_str()), io.why_kv_paging, info.why_kv_paging, io.must_kv_paging);
+    const std::string kv_file = info.kv_slots > 0 ? string_format(", %u of %u entries per layer, the others in a file in %s", info.kv_slots, info.kv_rows, info.kv_dir.c_str()) : "";
+    line("kv-paging",       info.kv_paging, string_format("room for %u tokens, %s of it in RAM%s", llama_n_ctx(ctx), size_str(kv_ram).c_str(), kv_file.c_str()), io.why_kv_paging, info.why_kv_paging, io.must_kv_paging);
     IO_INF("  %-16s %s%s", "lookup", info.lookup_device ? "gpu" : "cpu", io.lookup_both && io.tune && params.warmup ? ", the trial after loading also tries the other" : "");
     if (io.cache_routing > 0.0f) {
         IO_WRN("  %-16s %g%%: the answers are not those of the model", "cache-routing", 100.0*io.cache_routing);

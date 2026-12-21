@@ -16,21 +16,30 @@
 static_assert(KV_BLOCK_SIZE == KV_BINS, "the histogram kernels need one thread per bin");
 
 // params: address of K, address of V (int64), bytes per row
+// with slots: slots (K, then V), map cell -> slot,
+// bytes per row | slots << 32
 struct kv_rows {
-    char  * k;
-    char  * v;
-    int64_t row_size;
+    char          * k;
+    char          * v;
+    const int32_t * map; // nullptr: the row of a cell is at its index
+    int64_t         row_size;
 };
 
 static kv_rows kv_rows_init(const ggml_tensor * op) {
     int64_t p[3];
     memcpy(p, &op->op_params[GGML_INTERNAL_OP_PARAMS], sizeof(p));
-    return { (char *) (intptr_t) p[0], (char *) (intptr_t) p[1], p[2] };
+    const int64_t n_slots = p[2] >> 32;
+    if (n_slots > 0) {
+        const int64_t row_size = p[2] & 0xffffffff;
+        char * k = (char *) (intptr_t) p[0];
+        return { k, k ? k + n_slots*row_size : nullptr, (const int32_t *) (intptr_t) p[1], row_size };
+    }
+    return { (char *) (intptr_t) p[0], (char *) (intptr_t) p[1], nullptr, p[2] };
 }
 
 // true if the device can use the host address
 static bool kv_rows_mapped(const kv_rows & rows) {
-    for (const char * ptr : { rows.k, rows.v }) {
+    for (const void * ptr : { (const void *) rows.k, (const void *) rows.v, (const void *) rows.map }) {
         if (ptr == nullptr) {
             continue;
         }
@@ -67,7 +76,7 @@ bool ggml_cuda_kv_store_supported(const ggml_tensor * op) {
 }
 
 // each thread converts and writes 16 bytes
-static __global__ void kv_store_kernel(const float * k, const float * v, const int64_t * cells, char * host_k, char * host_v, int32_t * map, int32_t * slots, const int64_t n, const int n_embd) {
+static __global__ void kv_store_kernel(const float * k, const float * v, const int64_t * cells, char * host_k, char * host_v, const int32_t * rows_map, int32_t * map, int32_t * slots, const int64_t n, const int n_embd) {
     const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
     const int     n_vec = n_embd/8;
     if (i >= 2*n*n_vec) {
@@ -78,13 +87,16 @@ static __global__ void kv_store_kernel(const float * k, const float * v, const i
     const int64_t row  = j / n_vec;
     const int     col  = j % n_vec;
     const float * src  = (is_v ? v : k) + row*n_embd + 8*col;
+    const int64_t at   = rows_map ? rows_map[cells[row]] : cells[row];
 
     __align__(16) half tmp[8];
 #pragma unroll
     for (int c = 0; c < 8; ++c) {
         tmp[c] = ggml_cuda_cast<half>(src[c]);
     }
-    ((int4 *) ((is_v ? host_v : host_k) + cells[row]*n_embd*sizeof(half)))[col] = *(const int4 *) tmp;
+    if (at >= 0) {
+        ((int4 *) ((is_v ? host_v : host_k) + at*n_embd*sizeof(half)))[col] = *(const int4 *) tmp;
+    }
 
     if (map != nullptr && !is_v && col == 0) {
         const int32_t s = map[cells[row]];
@@ -104,7 +116,7 @@ void ggml_cuda_kv_store(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int64_t n          = ggml_nrows(k);
     const int64_t num_blocks = (2*n*(k->ne[0]/8) + KV_BLOCK_SIZE - 1)/KV_BLOCK_SIZE;
     kv_store_kernel<<<num_blocks, KV_BLOCK_SIZE, 0, ctx.stream()>>>(
-        (const float *) k->data, (const float *) v->data, (const int64_t *) dst->src[2]->data, rows.k, rows.v,
+        (const float *) k->data, (const float *) v->data, (const int64_t *) dst->src[2]->data, rows.k, rows.v, rows.map,
         dst->src[3] ? (int32_t *) dst->src[3]->data : nullptr, dst->src[3] ? (int32_t *) dst->src[4]->data : nullptr, n, (int) k->ne[0]);
 }
 
@@ -618,7 +630,7 @@ bool ggml_cuda_kv_load_supported(const ggml_tensor * op) {
 }
 
 // 16 bytes per thread keep the bus busy
-static __global__ void kv_load_kernel(const int32_t * picks, const char * k, const char * v, int4 * dst, const int64_t n, const int64_t row_size) {
+static __global__ void kv_load_kernel(const int32_t * picks, const int32_t * rows_map, const char * k, const char * v, int4 * dst, const int64_t n, const int64_t row_size) {
     const int64_t i     = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
     const int     n_vec = row_size/16;
     if (i >= 2*n*n_vec) {
@@ -627,11 +639,28 @@ static __global__ void kv_load_kernel(const int32_t * picks, const char * k, con
     const bool    is_v = i >= n*n_vec;
     const int64_t j    = is_v ? i - n*n_vec : i;
     const int32_t cell = picks[j / n_vec];
+    const int64_t at   = cell >= 0 && rows_map ? rows_map[cell] : cell;
     int4 x = make_int4(0, 0, 0, 0);
-    if (cell >= 0) {
-        x = ((const int4 *) ((is_v ? v : k) + cell*row_size))[j % n_vec];
+    if (at >= 0) {
+        x = ((const int4 *) ((is_v ? v : k) + at*row_size))[j % n_vec];
     }
     dst[i] = x;
+}
+
+// a range via the map, the host copies rows without a slot
+static __global__ void kv_gather_kernel(const int32_t * rows_map, const char * k, const char * v, char * dst, const int64_t dst_v, const int64_t n, const int64_t row_size) {
+    const int64_t i     = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+    const int     n_vec = row_size/16;
+    if (i >= 2*n*n_vec) {
+        return;
+    }
+    const bool    is_v = i >= n*n_vec;
+    const int64_t j    = is_v ? i - n*n_vec : i;
+    const int64_t row  = j / n_vec;
+    const int32_t at   = rows_map[row];
+    if (at >= 0) {
+        ((int4 *) (dst + (is_v ? dst_v : 0) + row*row_size))[j % n_vec] = ((const int4 *) ((is_v ? v : k) + at*row_size))[j % n_vec];
+    }
 }
 
 void ggml_cuda_kv_load(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -640,9 +669,15 @@ void ggml_cuda_kv_load(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     GGML_ASSERT(rows.k != nullptr && rows.v != nullptr);
 
     const int64_t n = picks != nullptr ? dst->ne[1] : kv_load_n_first(dst);
+    const int64_t num_blocks = (2*n*(rows.row_size/16) + KV_BLOCK_SIZE - 1)/KV_BLOCK_SIZE;
     if (picks != nullptr) {
-        const int64_t num_blocks = (2*n*(rows.row_size/16) + KV_BLOCK_SIZE - 1)/KV_BLOCK_SIZE;
-        kv_load_kernel<<<num_blocks, KV_BLOCK_SIZE, 0, ctx.stream()>>>((const int32_t *) picks->data, rows.k, rows.v, (int4 *) dst->data, n, rows.row_size);
+        kv_load_kernel<<<num_blocks, KV_BLOCK_SIZE, 0, ctx.stream()>>>((const int32_t *) picks->data, rows.map, rows.k, rows.v, (int4 *) dst->data, n, rows.row_size);
+        return;
+    }
+    if (rows.map != nullptr) {
+        if (n > 0) {
+            kv_gather_kernel<<<num_blocks, KV_BLOCK_SIZE, 0, ctx.stream()>>>(rows.map, rows.k, rows.v, (char *) dst->data, (int64_t) dst->nb[2], n, rows.row_size);
+        }
         return;
     }
 
@@ -779,7 +814,7 @@ bool ggml_cuda_kv_fill_supported(const ggml_tensor * op) {
         rows.row_size == (int64_t) ggml_row_size(pool->type, pool->ne[0]) && rows.row_size % 16 == 0 && kv_rows_mapped(rows);
 }
 
-static __global__ void kv_fill_kernel(const int32_t * fills, const int32_t * n_fills, const char * k, const char * v, char * pool, const int64_t row_size, const int64_t pool_v) {
+static __global__ void kv_fill_kernel(const int32_t * fills, const int32_t * n_fills, const int32_t * rows_map, const char * k, const char * v, char * pool, const int64_t row_size, const int64_t pool_v) {
     const int     n_vec = row_size/16;
     const int64_t n     = (int64_t) *n_fills*2*n_vec;
 #pragma unroll 4
@@ -788,8 +823,11 @@ static __global__ void kv_fill_kernel(const int32_t * fills, const int32_t * n_f
         const int     col  = i % (2*n_vec); // K, then V
         const int64_t cell = fills[2*row + 0];
         const int64_t slot = fills[2*row + 1];
+        const int64_t at   = rows_map ? rows_map[cell] : cell;
         const bool    is_v = col >= n_vec;
-        ((int4 *) (pool + (is_v ? pool_v : 0) + slot*row_size))[col % n_vec] = ((const int4 *) ((is_v ? v : k) + cell*row_size))[col % n_vec];
+        if (at >= 0) {
+            ((int4 *) (pool + (is_v ? pool_v : 0) + slot*row_size))[col % n_vec] = ((const int4 *) ((is_v ? v : k) + at*row_size))[col % n_vec];
+        }
     }
 }
 
@@ -800,5 +838,5 @@ void ggml_cuda_kv_fill(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     const int64_t   n_picks = dst->ne[0]*((dst->ne[1] - 1)/3);
     const int32_t * fills   = (const int32_t *) dst->data + n_picks;
-    kv_fill_kernel<<<KV_FILL_BLOCKS, KV_BLOCK_SIZE, 0, ctx.stream()>>>(fills, fills + 2*n_picks, rows.k, rows.v, (char *) pool->data, rows.row_size, (int64_t) pool->nb[2]);
+    kv_fill_kernel<<<KV_FILL_BLOCKS, KV_BLOCK_SIZE, 0, ctx.stream()>>>(fills, fills + 2*n_picks, rows.map, rows.k, rows.v, (char *) pool->data, rows.row_size, (int64_t) pool->nb[2]);
 }

@@ -53,6 +53,16 @@ static void test_options() {
         CHECK(common_io_engine_str(again) == common_io_engine_str(io), "%s", common_io_engine_str(io).c_str());
         const auto p = common_io_engine_to_llama(io);
         CHECK(p.reveries && p.kv_paging == 1 && !p.prefetch_token && p.prefetch_prompt && p.kv_pool == 4096 && p.expert_ram == (size_t) (32*GiB) && std::string(p.expert_heat) == "/state/uses", "params");
+        CHECK(p.kv_ram == 0.0f && p.kv_dir == nullptr, "no KV file");
+    }
+    {
+        auto io = common_io_engine_parse("reveries,kv-ram=4G,kv-dir=/data/kv");
+        CHECK(io.warnings.empty() && io.kv_ram == 4*GiB && io.kv_dir == "/data/kv", "%s", join(io.warnings).c_str());
+        CHECK(common_io_engine_str(io) == "reveries,kv-ram=4096M,kv-dir=/data/kv", "%s", common_io_engine_str(io).c_str());
+        io.kv_share = 0.25;
+        const auto p = common_io_engine_to_llama(io);
+        CHECK(p.kv_ram == 0.25f && std::string(p.kv_dir) == "/data/kv", "KV file params");
+        CHECK(!common_io_engine_parse("reveries,kv-ram=lots").warnings.empty(), "a wrong kv-ram");
     }
     const std::pair<const char *, int64_t> sizes[] = {
         { "auto", -1 }, { "all", 0 }, { "32G", 32*GiB }, { "32GiB", 32*GiB }, { "32 gb", 32*GiB }, { "1.5g", 3*GiB/2 }, { "32768", 32*GiB }, { "512M", 512*MiB }, { "1T", 1024*GiB },
@@ -167,7 +177,8 @@ struct fake {
             g.cache = (int64_t) ((double) s.cache*std::max<int64_t>(pc.gpus[i] - g.model - g.context, 1)/rest);
         }
         need.experts        = ram ? m.experts : 0;
-        need.ram_context    = paged ? (int64_t) (m.kv_ram*s.n_ctx) : 0;
+        // rows in a file: one step's rows and the maps stay in RAM
+        need.ram_context    = !paged ? 0 : s.kv_share <= 0.0 ? (int64_t) (m.kv_ram*s.n_ctx) : (int64_t) (m.kv_ram*s.n_ctx*std::max(s.kv_share, 0.1)) + 64*MiB;
         need.ram_compute    = 150*MiB;
         need.expert_ram_min = m.step_min;
         return true;
@@ -183,7 +194,7 @@ static void check_plan(const common_io_wish & wish, const common_io_pc & pc, fak
     const common_io_plan plan = decide(wish, pc, f);
     const auto & s = plan.sizes;
     const std::string info = what + ": ctx " + std::to_string(s.n_ctx) + ", ubatch " + std::to_string(s.n_ubatch) + ", cache " + std::to_string(s.cache/MiB) + " MiB, expert RAM " + std::to_string(s.expert_ram/MiB) +
-        ", paging " + std::to_string(s.kv_paging) + ", prompt " + std::to_string(s.prefetch_prompt) + ", idle '" + plan.idle + "' " + join(plan.warnings);
+        ", paging " + std::to_string(s.kv_paging) + ", KV in RAM " + std::to_string(s.kv_share) + ", prompt " + std::to_string(s.prefetch_prompt) + ", idle '" + plan.idle + "' " + join(plan.warnings);
 
     CHECK(f.n_measured <= 60, "%d measurements, %s", f.n_measured, info.c_str());
     if (!plan.idle.empty()) {
@@ -230,9 +241,13 @@ static void check_plan(const common_io_wish & wish, const common_io_pc & pc, fak
     }
     CHECK(!wish.draft || s.draft || mentions(plan.warnings, "draft model"), "%s", info.c_str());
     CHECK(!s.one_tensor || (s.prefetch_prompt && !s.two_layers), "%s", info.c_str());
+    // a KV file: on a drive, with paging, and with a warning
+    CHECK(s.kv_share == 0.0 || (s.kv_share > 0.0 && s.kv_share < 1.0 && s.kv_paging && pc.kv_drive >= 0), "%s", info.c_str());
+    CHECK(s.kv_share == 0.0 || wish.io.kv_ram > 0 || (wish.n_ctx > 0 && mentions(plan.warnings, "the KV cache does not fit in the RAM")), "%s", info.c_str());
+    CHECK(wish.io.kv_ram != 0 || s.kv_share == 0.0, "%s", info.c_str());
     // nothing given: no warning, except what makes it slower
     if (s.draft && wish.n_ctx == 0 && wish.n_ubatch == 0 && wish.cache == 0 && !wish.load_mode && !wish.prompt_ram_given && wish.io.kv_paging != COMMON_IO_ON && wish.io.prefetch_token != COMMON_IO_ON &&
-            wish.io.prefetch_prompt != COMMON_IO_ON && wish.io.lookup_gpu != COMMON_IO_ON && wish.io.expert_ram < 0) {
+            wish.io.prefetch_prompt != COMMON_IO_ON && wish.io.lookup_gpu != COMMON_IO_ON && wish.io.expert_ram < 0 && wish.io.kv_ram < 0) {
         CHECK(plan.warnings.empty() || (s.one_tensor && plan.warnings.size() == 1 && mentions(plan.warnings, "a layer of experts does not fit")), "%s", info.c_str());
     }
 }
@@ -403,6 +418,74 @@ static void test_pseudo_moe() {
     CHECK(decide(open, pc, g).idle.find("experts of a layer") == std::string::npos, "8 of 64");
 }
 
+// a part of the KV cache in a file
+static void test_kv_file() {
+    const fake_model & nano = models[0];
+    common_io_pc pc;
+    pc.gpus     = { 16092*MiB };
+    pc.ram      = 10*GiB;
+    pc.kv_drive = 100*GiB;
+    common_io_wish wish;
+    wish.prompt_ram  = 8*GiB;
+    wish.io.reveries = true;
+    wish.n_ctx       = 1048576;
+    {
+        // a given context stays, part of its KV cache to the drive
+        fake f { nano, pc };
+        check_plan(wish, pc, f, "nano, 10 GiB of RAM, 1M tokens");
+        const auto plan = decide(wish, pc, f);
+        CHECK(plan.sizes.n_ctx == 1048576 && plan.sizes.kv_share > 0.0 && plan.sizes.kv_share < 1.0 && mentions(plan.warnings, "goes to a file in /var/tmp"),
+            "share %.3f, ctx %u: %s", plan.sizes.kv_share, plan.sizes.n_ctx, join(plan.warnings).c_str());
+    }
+    {
+        // no drive, or kv-ram=all: a smaller context
+        for (int i = 0; i < 2; i++) {
+            common_io_pc no = pc;
+            common_io_wish w = wish;
+            if (i == 0) {
+                no.kv_drive = -1;
+                no.kv_why   = "/var/tmp is in RAM (kv-dir)";
+            } else {
+                w.io.kv_ram = 0;
+            }
+            fake f { nano, no };
+            check_plan(w, no, f, i == 0 ? "nano, no drive" : "nano, kv-ram=all");
+            const auto plan = decide(w, no, f);
+            CHECK(plan.sizes.kv_share == 0.0 && plan.sizes.n_ctx < 1048576 && mentions(plan.warnings, "--ctx-size"), "share %.3f, ctx %u", plan.sizes.kv_share, plan.sizes.n_ctx);
+        }
+    }
+    {
+        // kv-ram given on a large PC, and with no drive
+        common_io_pc big = pc;
+        big.ram = 58*GiB;
+        common_io_wish w = wish;
+        w.n_ctx     = 262144;
+        w.io.kv_ram = GiB;
+        fake f { nano, big };
+        check_plan(w, big, f, "nano, kv-ram=1G");
+        const auto plan = decide(w, big, f);
+        CHECK(plan.sizes.n_ctx == 262144 && plan.sizes.kv_share > 0.3 && plan.sizes.kv_share < 0.6 && plan.warnings.empty(), "share %.3f: %s", plan.sizes.kv_share, join(plan.warnings).c_str());
+        big.kv_drive = -1;
+        big.kv_why   = "it needs one GPU";
+        fake g { nano, big };
+        const auto none = decide(w, big, g);
+        CHECK(none.sizes.kv_share == 0.0 && mentions(none.warnings, "kv-ram=1.0 GiB is not possible: it needs one GPU"), "%s", join(none.warnings).c_str());
+        // more than the KV cache needs: all of it in RAM
+        w.io.kv_ram = 16*GiB;
+        fake h { nano, big };
+        const auto all = decide(w, big, h);
+        CHECK(all.sizes.kv_share == 0.0 && all.warnings.empty(), "%s", join(all.warnings).c_str());
+    }
+    {
+        // the context is open: it is chosen to fit, no file
+        common_io_wish w = wish;
+        w.n_ctx = 0;
+        fake f { nano, pc };
+        const auto plan = decide(w, pc, f);
+        CHECK(plan.sizes.kv_share == 0.0, "share %.3f", plan.sizes.kv_share);
+    }
+}
+
 static void test_random(size_t n) {
     std::mt19937 rng(1234);
     auto pick = [&](const auto & values) { return values[rng() % (sizeof(values)/sizeof(values[0]))]; };
@@ -429,6 +512,7 @@ static void test_random(size_t n) {
         pc.two_queues     = rng() % 8 != 0;
         pc.pinned_max     = pc.pinned ? 0 : std::max<int64_t>(pc.ram/2 - 2*GiB, 1);
         pc.drive          = pc.gpus.size() == 1 && rng() % 8 != 0;
+        pc.kv_drive       = rng() % 4 == 0 ? -1 : (int64_t) (rng() % 200)*GiB;
 
         common_io_wish w;
         w.n_ctx       = pick(ctxs);
@@ -447,6 +531,7 @@ static void test_random(size_t n) {
         w.io.prefetch_prompt = pick(switches);
         w.io.lookup_gpu      = pick(switches);
         w.io.expert_ram      = pick(experts);
+        w.io.kv_ram          = rng() % 4 != 0 ? -1 : pick(experts);
 
         fake_model m = pick(models);
         fake f { m, pc };
@@ -469,6 +554,7 @@ int main() {
     test_options();
     test_known();
     test_pseudo_moe();
+    test_kv_file();
     test_random(200000);
     if (n_failed > 0) {
         printf("%d checks failed\n", n_failed);

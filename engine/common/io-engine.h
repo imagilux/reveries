@@ -29,6 +29,8 @@ struct common_params_io_engine {
     common_io_switch lookup_gpu      = COMMON_IO_AUTO;
 
     uint32_t    kv_pool    = 8192;
+    int64_t     kv_ram     = -1; // bytes for the rows of the KV cache, 0 = all, -1 = auto
+    std::string kv_dir;          // folder of the file with the other rows, empty = /var/tmp
     int64_t     expert_ram = -1; // bytes, 0 = all the experts, -1 = auto
     float       cache_routing = 0.0f; // 0.1 = 10%, 0 = off
     bool        tune = true;          // try the choices that can be switched, keep the fastest
@@ -40,6 +42,7 @@ struct common_params_io_engine {
     bool planned  = false;
     bool no_draft   = false; // the draft model does not fit
     bool two_layers = true; // prefetch_prompt: whole layers ahead
+    double kv_share = 0.0;  // share of KV rows in RAM, the rest in a file, 0 = all
     bool one_tensor = false; // prefetch_prompt: one expert tensor at a time
     bool lowering = true; // sizes that are too large may be lowered
     bool lookup_both = false; // the GPU and the CPU can look up, the trial chooses
@@ -94,6 +97,8 @@ struct common_io_pc {
     bool    pinned         = true;  // the GPUs can copy from pinned RAM on their own
     int64_t pinned_max     = 0;     // bytes of RAM that the GPU driver can pin, 0 = no limit
     bool    drive          = true;  // experts can be read from the model file when they are needed
+    int64_t kv_drive       = -1;    // bytes free for a file of KV rows, -1 = not possible
+    std::string kv_why;             // why not
 };
 
 struct common_io_model {
@@ -119,6 +124,7 @@ struct common_io_sizes {
     bool one_tensor      = false; // one expert tensor at a time, if a layer does not fit
     bool lookup_gpu      = false;
 
+    double  kv_share   = 0.0;   // share of KV rows in RAM, the rest in a file, 0 = all
     bool    mapped     = false; // the model file is mapped
     bool    direct_io  = false; // no second copy of the file in the page cache
     int64_t expert_ram = 0;     // mapped: pinned bytes for the experts, 0 = none
