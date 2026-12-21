@@ -113,15 +113,16 @@ struct fake_model {
     bool    paging;      // has an index
     bool    early;       // selects its experts early
     int64_t step_min;    // RAM for the experts of one step
+    int     tensors;     // expert tensors of a layer
     int64_t draft = 1200*MiB; // a draft model with its context
 };
 
 static const fake_model models[] = {
-    { "nano",  { 512, 1048576, 4096 },  5300*MiB, 45696*MiB, 1632*MiB, 11.7*1024, 2.3*1024, 9.0*1024, true,  true,  1150*MiB },
-    { "qwen",  { 256, 262144,  4096 },  5600*MiB, 17300*MiB,  440*MiB, 21.0*1024, 3.0*1024, 18.*1024, true,  false,  500*MiB },
-    { "other", { 64,  131072,  4096 },  3500*MiB, 12000*MiB,  300*MiB, 30.0*1024, 0,        0,        false, false,  600*MiB },
-    { "huge",  { 384, 163840,  4096 }, 24000*MiB, 380*GiB,   6400*MiB, 60.0*1024, 0,        0,        false, false, 4000*MiB },
-    { "dense", { 0,   131072,  4096 },  8000*MiB, 0,          0,       50.0*1024, 0,        0,        false, false,  0 },
+    { "nano",  { 512, 1048576, 4096 },  5300*MiB, 45696*MiB, 1632*MiB, 11.7*1024, 2.3*1024, 9.0*1024, true,  true,  1150*MiB, 2 },
+    { "qwen",  { 256, 262144,  4096 },  5600*MiB, 17300*MiB,  440*MiB, 21.0*1024, 3.0*1024, 18.*1024, true,  false,  500*MiB, 3 },
+    { "other", { 64,  131072,  4096 },  3500*MiB, 12000*MiB,  300*MiB, 30.0*1024, 0,        0,        false, false,  600*MiB, 3 },
+    { "huge",  { 384, 163840,  4096 }, 24000*MiB, 380*GiB,   6400*MiB, 60.0*1024, 0,        0,        false, false, 4000*MiB, 3 },
+    { "dense", { 0,   131072,  4096 },  8000*MiB, 0,          0,       50.0*1024, 0,        0,        false, false,  0,       0 },
 };
 
 struct fake {
@@ -137,7 +138,7 @@ struct fake {
         const bool paged = s.kv_paging && m.paging && can_prefetch;
         need.why_kv_paging       = s.kv_paging && !paged ? "no index" : "";
         need.why_prefetch_token  = s.prefetch_token  && !(m.early && can_prefetch) ? "late" : "";
-        need.why_prefetch_prompt = s.prefetch_prompt && (!can_prefetch || (!s.two_layers && !m.early)) ? "no operation" : "";
+        need.why_prefetch_prompt = s.prefetch_prompt && (!can_prefetch || (!s.two_layers && !s.one_tensor && !m.early)) ? "no operation" : "";
         need.why_lookup_gpu      = s.lookup_gpu && !pc.gpu_lookup ? "only NVIDIA" : "";
         const size_t n = pc.gpus.size();
         need.gpus.resize(n);
@@ -146,8 +147,9 @@ struct fake {
         for (const int64_t g : pc.gpus) {
             sum += g;
         }
-        // a large batch copies one or two layers
-        const int64_t layers  = ram ? m.layer*(s.prefetch_prompt && s.two_layers && need.why_prefetch_prompt.empty() && s.cache > 0 && s.n_ubatch >= 2048 ? 2 : 1) : 0;
+        // a large batch copies one or two layers, or one tensor
+        const bool    tensor  = s.prefetch_prompt && s.one_tensor && need.why_prefetch_prompt.empty() && m.tensors > 0;
+        const int64_t layers  = !ram ? 0 : tensor ? m.layer/m.tensors : m.layer*(s.prefetch_prompt && s.two_layers && need.why_prefetch_prompt.empty() && s.cache > 0 && s.n_ubatch >= 2048 ? 2 : 1);
         const int64_t compute = layers + (int64_t) s.n_ubatch*300*1024 + (paged ? 0 : (int64_t) s.n_ubatch*s.n_ctx*2);
         // the layers are split by the free memory
         double rest = 0.0;
@@ -227,8 +229,9 @@ static void check_plan(const common_io_wish & wish, const common_io_pc & pc, fak
         CHECK(asked != COMMON_IO_ON  ||  on || mentions(plan.warnings, name), "%s, %s", name, info.c_str());
     }
     CHECK(!wish.draft || s.draft || mentions(plan.warnings, "draft model"), "%s", info.c_str());
-    // nothing given: nothing to warn about
-    if (s.draft && wish.n_ctx == 0 && wish.n_ubatch == 0 && wish.cache == 0 && !wish.load_mode && !wish.prompt_ram_given && wish.io.kv_paging != COMMON_IO_ON && wish.io.prefetch_token != COMMON_IO_ON &&
+    CHECK(!s.one_tensor || (s.prefetch_prompt && !s.two_layers && mentions(plan.warnings, "one expert tensor at a time")), "%s", info.c_str());
+    // nothing given: no warning, except what makes it slower
+    if (s.draft && !s.one_tensor && wish.n_ctx == 0 && wish.n_ubatch == 0 && wish.cache == 0 && !wish.load_mode && !wish.prompt_ram_given && wish.io.kv_paging != COMMON_IO_ON && wish.io.prefetch_token != COMMON_IO_ON &&
             wish.io.prefetch_prompt != COMMON_IO_ON && wish.io.lookup_gpu != COMMON_IO_ON && wish.io.expert_ram < 0) {
         CHECK(plan.warnings.empty(), "%s", info.c_str());
     }
@@ -271,6 +274,32 @@ static void test_known() {
         w.cache = 8000*MiB;
         const auto fixed = decide(w, pc, f);
         CHECK(fixed.sizes.cache == 8000*MiB && fixed.sizes.n_ctx == 262144 && mentions(fixed.warnings, "--fit off"), "%s", join(fixed.warnings).c_str());
+    }
+    {
+        // 8 GB: a layer of experts does not fit, one tensor does
+        common_io_pc pc;
+        pc.gpus = { 7900*MiB };
+        pc.ram  = 58*GiB;
+        fake f { nano, pc };
+        const auto plan = decide(open, pc, f);
+        CHECK(plan.idle.empty() && plan.sizes.prefetch_prompt && plan.sizes.one_tensor && !plan.sizes.two_layers && plan.sizes.cache >= 256*MiB && mentions(plan.warnings, "one expert tensor at a time"),
+            "ubatch %u, cache %" PRId64 ", idle '%s' %s", plan.sizes.n_ubatch, plan.sizes.cache/MiB, plan.idle.c_str(), join(plan.warnings).c_str());
+        // a GPU with room for a layer does not use it
+        pc.gpus = { 9500*MiB };
+        fake g { nano, pc };
+        const auto layer = decide(open, pc, g);
+        CHECK(layer.idle.empty() && layer.sizes.prefetch_prompt && !layer.sizes.one_tensor && !mentions(layer.warnings, "one expert tensor"), "%s", join(layer.warnings).c_str());
+        // not without prefetch-prompt, nor if a tensor does not fit
+        pc.gpus = { 7900*MiB };
+        common_io_wish w = open;
+        w.io.prefetch_prompt = COMMON_IO_OFF;
+        fake h { nano, pc };
+        const auto off = decide(w, pc, h);
+        CHECK(!off.idle.empty() && !off.sizes.one_tensor, "%s", join(off.warnings).c_str());
+        pc.gpus = { 6600*MiB };
+        fake k { nano, pc };
+        const auto small = decide(open, pc, k);
+        CHECK(!small.idle.empty() && !small.sizes.one_tensor, "%s", join(small.warnings).c_str());
     }
     {
         // not enough RAM for all the experts

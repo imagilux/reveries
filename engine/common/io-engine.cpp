@@ -327,7 +327,8 @@ llama_io_engine_params common_io_engine_to_llama(const common_params_io_engine &
     res.prefetch_prompt = io.prefetch_prompt != COMMON_IO_OFF;
     res.lookup_device   = io.lookup_both ? 2 : io.lookup_gpu == COMMON_IO_ON ? 1 : 0;
     res.cache_routing   = io.cache_routing;
-    res.prefetch_prompt_min = io.two_layers ? res.prefetch_prompt_min : 0;
+    res.prefetch_prompt_min = io.two_layers && !io.one_tensor ? res.prefetch_prompt_min : 0;
+    res.prefetch_prompt_tensor = io.prefetch_prompt != COMMON_IO_OFF && io.one_tensor;
     res.kv_pool         = io.kv_pool;
     res.expert_ram      = (size_t) std::max<int64_t>(io.expert_ram, 0);
     res.expert_heat     = io.expert_heat.empty() ? nullptr : io.expert_heat.c_str();
@@ -353,17 +354,21 @@ struct io_planner {
     common_io_need need = {};           // of the last sizes that were tried
     int64_t        cache_min = 256*MiB; // a cache smaller than this is not worth a larger batch
 
+    // room for the cache with a layer, where it was too small
+    std::map<std::pair<uint32_t, bool>, int64_t> layer_room = {};
+    int64_t saving = 0; // what one tensor at a time saves, 0 = not known
+
     // the same sizes are tried several times
     std::map<std::vector<int64_t>, std::pair<bool, common_io_need>> known = {};
 
     bool look(const common_io_sizes & s, common_io_need & n) {
-        const auto [it, is_new] = known.try_emplace({ s.n_ctx, s.n_ubatch, s.cache, s.experts_ram, s.draft, s.kv_paging, s.prefetch_token, s.prefetch_prompt, s.two_layers, s.lookup_gpu });
+        const auto [it, is_new] = known.try_emplace({ s.n_ctx, s.n_ubatch, s.cache, s.experts_ram, s.draft, s.kv_paging, s.prefetch_token, s.prefetch_prompt, s.two_layers, s.one_tensor, s.lookup_gpu });
         if (is_new) {
             it->second.first = measure(s, it->second.second);
             const auto & m = it->second.second;
             for (size_t i = 0; i < m.gpus.size() && i < pc.gpus.size(); i++) {
                 LOG_DBG("io-engine: plan: ctx %u, ubatch %u, cache %" PRId64 ", draft %d, ahead %d%s: GPU %zu has %" PRId64 " MiB free, model %" PRId64 ", context %" PRId64 ", compute %" PRId64 " (lent %" PRId64 ")%s\n",
-                    s.n_ctx, s.n_ubatch, s.cache/MiB, s.draft, s.prefetch_prompt, s.two_layers ? " (two layers)" : "", i, pc.gpus[i]/MiB,
+                    s.n_ctx, s.n_ubatch, s.cache/MiB, s.draft, s.prefetch_prompt, s.two_layers ? " (two layers)" : s.one_tensor ? " (one tensor)" : "", i, pc.gpus[i]/MiB,
                     m.gpus[i].model/MiB, m.gpus[i].context/MiB, m.gpus[i].compute/MiB, m.gpus[i].lent/MiB, it->second.first ? "" : ", failed");
             }
         }
@@ -512,6 +517,7 @@ struct io_planner {
         common_io_need  lo, hi;
         s.prefetch_prompt = false;
         s.two_layers      = false;
+        s.one_tensor      = false;
         s.n_ubatch        = std::min<uint32_t>(wish.n_ubatch > 0 ? wish.n_ubatch : 2048, model.n_ctx_min);
         s.n_ctx           = std::min(model.n_ctx_min, model.n_ctx_train);
         if (model.n_ctx_train <= s.n_ctx || !look(s, lo)) {
@@ -545,25 +551,46 @@ struct io_planner {
     }
 
     // the batch size, the copies ahead and the cache
-    bool choose_gpu() {
+    // tensors: one tensor at a time, probe: the smallest sizes
+    bool choose_gpu(bool tensors = false, bool probe = false) {
         auto & s = plan.sizes;
         const bool prefetch = s.prefetch_prompt;
 
         struct candidate {
             uint32_t n_ubatch;
             int      n_layers; // that are copied ahead at a time, 0 = not ahead
+            bool     one_tensor = false; // one expert tensor at a time
         };
         // one layer at a time, if the model allows it
         bool one_layer = false;
-        if (prefetch) {
+        if (prefetch && !tensors) {
             common_io_sizes one = s;
             common_io_need  n;
             one.two_layers = false;
+            one.one_tensor = false;
             one.cache      = cache_min;
             one_layer = look(one, n) && n.why_prefetch_prompt.empty();
         }
         auto candidates = [&](bool keep_ubatch) {
             std::vector<candidate> res;
+            // one tensor at a time: for GPUs without room for a layer
+            if (tensors) {
+                if (!prefetch) {
+                    return res;
+                }
+                if (wish.n_ubatch > 0) {
+                    for (uint32_t ub = wish.n_ubatch; ub == wish.n_ubatch || (!keep_ubatch && ub >= 256); ub /= 2) {
+                        res.push_back({ ub, 0, true });
+                    }
+                    return res;
+                }
+                for (const uint32_t ub : { 4096, 2048, 1024, 512 }) {
+                    if (ub <= 512 || (ub <= s.n_ctx && (wish.n_batch == 0 || ub <= wish.n_batch))) {
+                        res.push_back({ ub, 0, true });
+                    }
+                }
+                return res;
+            }
             if (wish.n_ubatch > 0) {
                 for (uint32_t ub = wish.n_ubatch; ub == wish.n_ubatch || (!keep_ubatch && ub >= 256); ub /= 2) {
                     for (int n = prefetch ? 2 : 0; n >= (prefetch && one_layer ? 1 : 0); n--) {
@@ -606,12 +633,14 @@ struct io_planner {
             small.n_ubatch        = 512;
             small.prefetch_prompt = false;
             small.two_layers      = false;
+            small.one_tensor      = false;
             return !look(small, n) || room(n, false) - room(need, false) <= room(n, false)/4;
         };
         auto attempt = [&](const candidate & c, bool keep_cache) {
             s.n_ubatch        = c.n_ubatch;
-            s.prefetch_prompt = c.n_layers > 0;
+            s.prefetch_prompt = c.n_layers > 0 || c.one_tensor;
             s.two_layers      = c.n_layers == 2;
+            s.one_tensor      = c.one_tensor;
             // the buffers depend on the cache too
             s.cache = wish.cache > 0 ? wish.cache : cache_min;
             for (int i = 0; i < 6; i++) {
@@ -646,14 +675,34 @@ struct io_planner {
             const auto cs = candidates(keep_ubatch);
             return std::any_of(cs.begin(), cs.end(), [&](const auto & c) { return attempt(c, keep_cache); });
         };
-        // the smallest one tells quickly if there is any
-        const bool ok = attempt(candidates(wish.no_lowering).back(), wish.no_lowering && wish.cache > 0) && (
-            (wish.cache > 0 && first_that_fits(true, true)) ||
-            ((wish.cache == 0 || !wish.no_lowering) && first_that_fits(true, false)) ||
-            (!wish.no_lowering && first_that_fits(false, false)));
-        if (!ok) {
+        auto fits = [&]() {
+            const auto smallest = candidates(wish.no_lowering);
+            const auto key      = std::make_pair(s.n_ctx, s.draft);
+            // sizes a layer missed by more than a tensor saves: skipped
+            if (smallest.empty() || (tensors && !probe && saving > 0 && layer_room.count(key) && layer_room[key] + saving < cache_min + 8*MiB)) {
+                return false;
+            }
+            // the smallest one tells quickly if there is any
+            if (!attempt(smallest.back(), wish.no_lowering && wish.cache > 0)) {
+                if (!tensors) {
+                    layer_room[key] = room(need, false);
+                }
+                return false;
+            }
+            if (probe) {
+                const auto it = layer_room.find(key);
+                saving = it != layer_room.end() ? room(need, false) - it->second : 0;
+                return true;
+            }
+            return (wish.cache > 0 && first_that_fits(true, true)) ||
+                ((wish.cache == 0 || !wish.no_lowering) && first_that_fits(true, false)) ||
+                (!wish.no_lowering && first_that_fits(false, false));
+        };
+        const bool ok = fits();
+        if (!ok || probe) {
             s.prefetch_prompt = prefetch;
             s.two_layers      = prefetch;
+            s.one_tensor      = false;
         }
         return ok;
     }
@@ -717,6 +766,7 @@ struct io_planner {
         const bool pinned = !s.mapped || s.expert_ram > 0;
         if (!pinned && s.prefetch_prompt) {
             s.prefetch_prompt = false;
+            s.one_tensor      = false;
             plan.why_prefetch_prompt = "the experts are not in pinned memory";
             if (wish.io.prefetch_prompt == COMMON_IO_ON) {
                 warn("prefetch-prompt=on is not possible: " + plan.why_prefetch_prompt);
@@ -802,22 +852,41 @@ struct io_planner {
         choose_ram();
 
         const bool prefetch = s.prefetch_prompt;
-        bool ok = choose_gpu();
-        while (!ok && (wish.n_ctx == 0 || !wish.no_lowering) && s.n_ctx/2 >= std::min(model.n_ctx_min, model.n_ctx_train)) {
-            s.n_ctx /= 2;
-            why_ctx = gpu_free_str();
-            ok = choose_gpu();
-        }
-        if (!ok && wish.draft && !wish.no_lowering) {
-            s.draft = false;
-            s.n_ctx = n_ctx_first;
-            while (!(ok = choose_gpu()) && s.n_ctx/2 >= std::min(model.n_ctx_min, model.n_ctx_train)) {
+        const bool draft    = s.draft;
+        const uint32_t n_ctx_ram = s.n_ctx; // what fits in the RAM
+        const uint32_t n_ctx_min = std::min(model.n_ctx_min, model.n_ctx_train);
+        bool dropped = false; // the draft model
+        // a smaller context first, then without the draft model
+        auto lower = [&](bool tensors) {
+            s.n_ctx = n_ctx_ram;
+            s.draft = draft;
+            bool ok = choose_gpu(tensors);
+            while (!ok && (wish.n_ctx == 0 || !wish.no_lowering) && s.n_ctx/2 >= n_ctx_min) {
                 s.n_ctx /= 2;
                 why_ctx = gpu_free_str();
+                ok = choose_gpu(tensors);
             }
-            if (ok) {
-                warn("the draft model does not fit, it is not used: writing is slower. " + gpu_free_str());
+            dropped = false;
+            if (!ok && wish.draft && !wish.no_lowering) {
+                s.draft = false;
+                s.n_ctx = n_ctx_first;
+                while (!(ok = choose_gpu(tensors)) && s.n_ctx/2 >= n_ctx_min) {
+                    s.n_ctx /= 2;
+                    why_ctx = gpu_free_str();
+                }
+                dropped = ok;
             }
+            return ok;
+        };
+        bool ok = lower(false);
+        // one tensor at a time only if no layer fits at all
+        if (!ok && prefetch) {
+            s.n_ctx = wish.n_ctx > 0 && wish.no_lowering ? n_ctx_first : n_ctx_min;
+            s.draft = draft && !(wish.draft && !wish.no_lowering);
+            ok = choose_gpu(true, true) && lower(true);
+        }
+        if (dropped) {
+            warn("the draft model does not fit, it is not used: writing is slower. " + gpu_free_str());
         }
         if (!ok && wish.no_lowering && (wish.n_ctx > 0 || wish.n_ubatch > 0 || wish.cache > 0)) {
             s.n_ctx           = n_ctx_first;
@@ -825,6 +894,7 @@ struct io_planner {
             s.cache           = wish.cache    > 0 ? wish.cache    : cache_min;
             s.prefetch_prompt = false;
             s.two_layers      = false;
+            s.one_tensor      = false;
             warn("the sizes do not fit (" + gpu_free_str() + "), but --fit off keeps them");
             ok = true;
         }
@@ -840,6 +910,9 @@ struct io_planner {
             if (wish.io.prefetch_prompt == COMMON_IO_ON) {
                 warn("prefetch-prompt=on is not possible: " + plan.why_prefetch_prompt);
             }
+        }
+        if (s.one_tensor) {
+            warn("a layer of experts does not fit in the GPU memory beside the rest: prompts copy one expert tensor at a time, which reads them slower. " + gpu_free_str());
         }
         if (wish.n_ctx > 0 && s.n_ctx != wish.n_ctx) {
             warn(string_format("--ctx-size %u does not fit, %u is used: %s", wish.n_ctx, s.n_ctx, why_ctx.c_str()) +
@@ -909,6 +982,7 @@ void io_apply(common_params & params, const common_io_sizes & s, const common_io
     io.prefetch_token  = s.prefetch_token  ? COMMON_IO_ON : COMMON_IO_OFF;
     io.prefetch_prompt = s.prefetch_prompt ? COMMON_IO_ON : COMMON_IO_OFF;
     io.two_layers      = s.two_layers;
+    io.one_tensor      = s.one_tensor;
     io.lookup_gpu      = s.lookup_gpu      ? COMMON_IO_ON : COMMON_IO_OFF;
     io.lookup_both     = s.lookup_gpu && s.prefetch_token;
     io.expert_ram      = s.expert_ram;
@@ -1407,7 +1481,7 @@ void common_io_engine_report(const common_params & params, const llama_context *
         early += string_format("%s%d layers guess them there", early.empty() ? "" : ", ", info.n_layer_guess);
     }
     line("prefetch-token",  info.prefetch_token,  early, io.why_prefetch_token, info.why_prefetch_token, io.must_prefetch_token);
-    line("prefetch-prompt", info.prefetch_prompt, string_format("%s at a time, batches of %u tokens", io.two_layers ? "two layers" : "one layer", llama_n_ubatch(ctx)), io.why_prefetch_prompt, info.why_prefetch_prompt, io.must_prefetch_prompt);
+    line("prefetch-prompt", info.prefetch_prompt, string_format("%s at a time, batches of %u tokens", io.one_tensor ? "one expert tensor" : io.two_layers ? "two layers" : "one layer", llama_n_ubatch(ctx)), io.why_prefetch_prompt, info.why_prefetch_prompt, io.must_prefetch_prompt);
     line("kv-paging",       info.kv_paging, string_format("room for %u tokens, %s of it in RAM", llama_n_ctx(ctx), size_str(kv_ram).c_str()), io.why_kv_paging, info.why_kv_paging, io.must_kv_paging);
     IO_INF("  %-16s %s%s", "lookup", info.lookup_device ? "gpu" : "cpu", io.lookup_both && io.tune && params.warmup ? ", the trial after loading also tries the other" : "");
     if (io.cache_routing > 0.0f) {

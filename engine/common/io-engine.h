@@ -40,6 +40,7 @@ struct common_params_io_engine {
     bool planned  = false;
     bool no_draft   = false; // the draft model does not fit
     bool two_layers = true; // prefetch_prompt: whole layers ahead
+    bool one_tensor = false; // prefetch_prompt: one expert tensor at a time
     bool lowering = true; // sizes that are too large may be lowered
     bool lookup_both = false; // the GPU and the CPU can look up, the trial chooses
     std::string idle;     // why there is nothing to move
@@ -115,6 +116,7 @@ struct common_io_sizes {
     bool prefetch_token  = false;
     bool prefetch_prompt = false;
     bool two_layers      = false; // whole layers ahead, with memory for two of them
+    bool one_tensor      = false; // one expert tensor at a time, if a layer does not fit
     bool lookup_gpu      = false;
 
     bool    mapped     = false; // the model file is mapped
