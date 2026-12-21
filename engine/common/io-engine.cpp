@@ -13,6 +13,7 @@
 #include <cctype>
 #include <cinttypes>
 #include <cmath>
+#include <filesystem>
 #include <cstring>
 #include <map>
 #include <sstream>
@@ -359,6 +360,12 @@ struct io_planner {
         const auto [it, is_new] = known.try_emplace({ s.n_ctx, s.n_ubatch, s.cache, s.experts_ram, s.draft, s.kv_paging, s.prefetch_token, s.prefetch_prompt, s.two_layers, s.lookup_gpu });
         if (is_new) {
             it->second.first = measure(s, it->second.second);
+            const auto & m = it->second.second;
+            for (size_t i = 0; i < m.gpus.size() && i < pc.gpus.size(); i++) {
+                LOG_DBG("io-engine: plan: ctx %u, ubatch %u, cache %" PRId64 ", draft %d, ahead %d%s: GPU %zu has %" PRId64 " MiB free, model %" PRId64 ", context %" PRId64 ", compute %" PRId64 " (lent %" PRId64 ")%s\n",
+                    s.n_ctx, s.n_ubatch, s.cache/MiB, s.draft, s.prefetch_prompt, s.two_layers ? " (two layers)" : "", i, pc.gpus[i]/MiB,
+                    m.gpus[i].model/MiB, m.gpus[i].context/MiB, m.gpus[i].compute/MiB, m.gpus[i].lent/MiB, it->second.first ? "" : ", failed");
+            }
         }
         n = it->second.second;
         return it->second.first;
@@ -661,6 +668,8 @@ struct io_planner {
         const int64_t free    = known ? pc.ram - rest - prompts - ram_reserve : INT64_MAX/2; // for the experts
 
         const int64_t most  = pc.pinned_max > 0 ? pc.pinned_max - need.ram_context - need.ram_compute : INT64_MAX/2; // that can be pinned
+        LOG_DBG("io-engine: plan: RAM %" PRId64 " MiB available, weights %" PRId64 ", context %" PRId64 ", compute %" PRId64 ", prompts %" PRId64 ", reserve %" PRId64 ", experts %" PRId64 ", free for them %" PRId64 "\n",
+            pc.ram/MiB, need.ram_weights/MiB, need.ram_context/MiB, need.ram_compute/MiB, prompts/MiB, ram_reserve/MiB, experts/MiB, free/MiB);
 
         const int64_t asked  = wish.io.expert_ram;
         const bool    part   = asked > 0 && asked < experts;
@@ -670,8 +679,10 @@ struct io_planner {
         const bool all = !part && ((experts <= std::min(free, most) && (pc.pinned || loaded || asked >= 0)) || (wish.no_lowering && (asked >= 0 || loaded)));
         int64_t limit = all ? experts + experts/8 + 64*MiB : 0; // the places are a bit larger than the experts
         std::string why_not;
+        // pages of mapped files stay in RAM: token table, draft
+        const int64_t mapped = known && model.file_bytes > experts ? model.file_bytes - experts : 0;
         if (!all && (part || pc.pinned || asked >= 0)) {
-            limit = std::min(free, most);
+            limit = std::min(free - mapped, most);
             if (part) {
                 limit = wish.no_lowering ? asked : std::min(std::max(asked, need.expert_ram_min), asked <= free + ram_reserve/2 ? most : limit);
             }
@@ -1195,6 +1206,19 @@ void common_io_engine_plan(common_params & params) {
     facts.n_expert_used = llama_model_n_expert_used(model);
     facts.n_ctx_train = (uint32_t) std::min<uint64_t>((uint64_t) llama_model_n_ctx_train(model)*n_streams, UINT32_MAX);
     facts.n_ctx_min   = (uint32_t) std::min<uint64_t>((uint64_t) std::max(params.fit_params_min_ctx, 256)*n_streams, UINT32_MAX);
+    std::vector<std::string> files = params.model.get_paths();
+    if (wish.draft) {
+        for (const auto & path : common_base_params_to_speculative(params).model.get_paths()) {
+            if (std::find(files.begin(), files.end(), path) == files.end()) {
+                files.push_back(path);
+            }
+        }
+    }
+    for (const auto & path : files) {
+        std::error_code ec;
+        const auto size = std::filesystem::file_size(path, ec);
+        facts.file_bytes += ec ? 0 : (int64_t) size;
+    }
 
     common_io_pc pc = io_find_pc(params, meter, nullptr);
     pc.drive = pc.gpus.size() == 1;

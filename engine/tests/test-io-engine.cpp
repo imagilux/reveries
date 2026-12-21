@@ -280,6 +280,12 @@ static void test_known() {
         fake f { nano, pc };
         const auto plan = decide(open, pc, f);
         CHECK(plan.sizes.mapped && plan.sizes.expert_ram > 20*GiB && plan.sizes.expert_ram < 27*GiB && plan.sizes.prefetch_prompt && plan.warnings.empty(), "%" PRId64 " %s", plan.sizes.expert_ram/MiB, join(plan.warnings).c_str());
+        // a mapped model file keeps the pages that it reads
+        fake_model with_files = nano;
+        with_files.facts.file_bytes = nano.experts + 6*GiB;
+        fake g { with_files, pc };
+        const auto files = decide(open, pc, g);
+        CHECK(files.sizes.mapped && files.sizes.expert_ram <= plan.sizes.expert_ram - 5*GiB && files.sizes.expert_ram > 14*GiB, "%" PRId64 " against %" PRId64, files.sizes.expert_ram/MiB, plan.sizes.expert_ram/MiB);
         pc.drive = false;
         const auto no_drive = decide(open, pc, f);
         CHECK(no_drive.sizes.mapped && no_drive.sizes.expert_ram == 0 && !no_drive.sizes.prefetch_prompt, "%s", join(no_drive.warnings).c_str());

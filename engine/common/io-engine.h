@@ -100,6 +100,7 @@ struct common_io_model {
     uint32_t n_ctx_train = 0; // of all the chats together
     uint32_t n_ctx_min   = 4096;
     uint32_t n_expert_used = 0; // by each token in a layer, 0 = not known
+    int64_t  file_bytes    = 0; // of the model files with the draft model, 0 = not known
 };
 
 // what can be chosen
