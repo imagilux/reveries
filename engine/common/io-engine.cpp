@@ -263,6 +263,8 @@ void common_io_engine_early(int argc, char ** argv) {
     setenv("GPU_MAX_HW_QUEUES", "2", 0);
     // wait for the GPU without interrupts
     setenv("ROC_ACTIVE_WAIT_TIMEOUT", "3000", 0);
+    // with more than 1, each graph build maps new memory
+    setenv("DEBUG_HIP_FORCE_GRAPH_QUEUES", "1", 0);
 #endif
 }
 
