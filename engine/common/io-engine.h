@@ -28,6 +28,7 @@ struct common_params_io_engine {
     common_io_switch prefetch_prompt = COMMON_IO_AUTO;
     common_io_switch lookup_gpu      = COMMON_IO_AUTO;
     common_io_switch gemv            = COMMON_IO_AUTO;
+    common_io_switch gemm            = COMMON_IO_AUTO;
     common_io_switch ram_lock        = COMMON_IO_AUTO;
     common_io_switch fuse            = COMMON_IO_AUTO;
 
@@ -54,6 +55,7 @@ struct common_params_io_engine {
     std::string why_prefetch_token;
     std::string why_prefetch_prompt;
     std::string why_gemv;
+    std::string why_gemm;
     std::string why_ram_lock;
     bool must_kv_paging       = false; // the user asked for these with =on
     bool must_prefetch_token  = false;

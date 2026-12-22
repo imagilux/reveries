@@ -36,19 +36,20 @@ static void test_options() {
         CHECK(!io.reveries && io.warnings.empty(), "genesis");
         CHECK(common_io_engine_str(io) == "genesis", "%s", common_io_engine_str(io).c_str());
         const auto p = common_io_engine_to_llama(io);
-        CHECK(!p.reveries && p.kv_paging == 0 && !p.prefetch_token && !p.prefetch_guess && !p.prefetch_prompt && !p.lookup_device && p.cache_routing == 0.0f && p.expert_ram == 0 && !p.gemv && !p.fuse, "genesis switches nothing on");
+        CHECK(!p.reveries && p.kv_paging == 0 && !p.prefetch_token && !p.prefetch_guess && !p.prefetch_prompt && !p.lookup_device && p.cache_routing == 0.0f && p.expert_ram == 0 && !p.gemv && !p.gemm && !p.fuse, "genesis switches nothing on");
     }
     {
         const auto io = common_io_engine_parse("reveries");
         CHECK(io.reveries && io.warnings.empty() && io.kv_paging == COMMON_IO_AUTO && io.expert_ram == -1 && io.kv_pool == 8192 && io.gemv == COMMON_IO_AUTO, "reveries");
         CHECK(common_io_engine_to_llama(io).gemv, "gemv=auto asks the GPU for its kernels");
+        CHECK(io.gemm == COMMON_IO_AUTO && common_io_engine_to_llama(io).gemm, "gemm=auto asks the GPU for its kernels");
         CHECK(io.ram_lock == COMMON_IO_AUTO && !common_io_engine_to_llama(io).ram_lock, "ram-lock=auto waits for the plan");
         CHECK(io.fuse == COMMON_IO_AUTO && common_io_engine_to_llama(io).fuse, "fuse=auto fuses");
         CHECK(common_io_engine_str(io) == "reveries", "%s", common_io_engine_str(io).c_str());
     }
     {
         // spaces and line breaks, e.g. from a folded yaml text
-        const auto io = common_io_engine_parse(" Reveries ,\n  kv-paging=on, prefetch_token=off ,prefetch-prompt=true,kv-pool=4096, expert-ram=32G,expert-heat=/state/uses,lookup=cpu, gemv=off, ram-lock=off, fuse=off,");
+        const auto io = common_io_engine_parse(" Reveries ,\n  kv-paging=on, prefetch_token=off ,prefetch-prompt=true,kv-pool=4096, expert-ram=32G,expert-heat=/state/uses,lookup=cpu, gemv=off, gemm=off, ram-lock=off, fuse=off,");
         CHECK(io.reveries && io.warnings.empty(), "%s", join(io.warnings).c_str());
         CHECK(io.kv_paging == COMMON_IO_ON && io.prefetch_token == COMMON_IO_OFF && io.prefetch_prompt == COMMON_IO_ON && io.lookup_gpu == COMMON_IO_OFF && io.gemv == COMMON_IO_OFF, "switches");
         CHECK(io.kv_pool == 4096 && io.expert_ram == 32*GiB && io.expert_heat == "/state/uses", "values");
@@ -58,6 +59,7 @@ static void test_options() {
         CHECK(p.reveries && p.kv_paging == 1 && !p.prefetch_token && p.prefetch_prompt && p.kv_pool == 4096 && p.expert_ram == (size_t) (32*GiB) && std::string(p.expert_heat) == "/state/uses", "params");
         CHECK(p.kv_ram == 0.0f && p.kv_dir == nullptr, "no KV file");
         CHECK(!p.gemv, "gemv=off");
+        CHECK(!p.gemm, "gemm=off");
         CHECK(io.ram_lock == COMMON_IO_OFF && !p.ram_lock, "ram-lock=off");
         CHECK(io.fuse == COMMON_IO_OFF && !p.fuse, "fuse=off");
     }
@@ -92,7 +94,7 @@ static void test_options() {
     // mistakes give a warning, the default stays
     for (const char * bad : { "kv-paging=maybe", "kv-paging=2", "kv-paging=", "kv-pool=-1", "kv-pool=many", "kv-pool=99999", "kv-pool=", "expert-ram=0", "expert-ram=lots", "expert-ram=-5G", "expert-ram=32X", "expert-ram=", "expert-ram=nan",
             "expert-heat=", "lookup=tpu", "prefetch-token=ja", "kv-pageing=on", "expert-ram", "expert-heat", "=on", "=",
-            "gemv=fast", "gemv=", "ram-lock=sometimes", "ram-lock=", "fuse=more", "fuse=", "cache-routing", "cache-routing=", "cache-routing=-5%", "cache-routing=150%", "cache-routing=lots", "cache-routing=10x", "cache-routing=on" }) {
+            "gemv=fast", "gemv=", "gemm=fast", "gemm=", "ram-lock=sometimes", "ram-lock=", "fuse=more", "fuse=", "cache-routing", "cache-routing=", "cache-routing=-5%", "cache-routing=150%", "cache-routing=lots", "cache-routing=10x", "cache-routing=on" }) {
         const auto io = common_io_engine_parse(std::string("reveries,") + bad);
         std::string name = bad;
         name = name.substr(0, name.find('='));
