@@ -227,7 +227,7 @@ static const io_option io_options[] = {
     },
     {
         "gemm", "auto|on|off",
-        "prompt kernels tuned for the GPU (RDNA4), for products of F32 weights such as the routers of the experts, in batches of 512 tokens or more; the last bits of the numbers change. auto: on where the GPU has them",
+        "prompt kernels tuned for the GPU (RDNA4), for products of F32 weights such as the routers of the experts and of weights with at most 8 rows, in batches of 9 tokens or more; they need no BLAS library, which loads its kernels on first use. The last bits of the numbers change. auto: on where the GPU has them",
         [](common_params_io_engine & io, const std::string & v) { return parse_switch(io.gemm, v); },
         [](const common_params_io_engine & io) { return std::string(switch_str(io.gemm)); },
     },

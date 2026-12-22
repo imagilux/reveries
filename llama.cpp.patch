@@ -882,7 +882,7 @@ index 62ac0ce..5b05065 100644
      { "ggml_internal_host_add",     ggml_cuda_internal_host_add_supported,     ggml_cuda_internal_host_add     },
  #endif
 diff --git a/ggml/src/ggml-cuda/mm.cu b/ggml/src/ggml-cuda/mm.cu
-index ab73945..004a54d 100644
+index ab73945..168bfae 100644
 --- a/ggml/src/ggml-cuda/mm.cu
 +++ b/ggml/src/ggml-cuda/mm.cu
 @@ -1,6 +1,7 @@
@@ -1000,7 +1000,7 @@ index ab73945..004a54d 100644
 +        return false;
 +    }
 +
-+    if (ggml_cuda_gemm_f32(ctx, src0, src1, dst)) {
++    if (ggml_cuda_gemm(ctx, src0, src1, dst)) {
 +        return false;
 +    }
 +
@@ -6427,7 +6427,7 @@ index 2a94822..f9052c2 100644
  llama_build_and_test(test-sleep.cpp LINK ggml)
  llama_build_and_test(test-backend-sched.cpp LINK ggml)
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 6a9a0e1..fe60d0e 100644
+index 6a9a0e1..a0dccb5 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
 @@ -4001,6 +4001,48 @@ struct test_softcap : public test_case {
@@ -6551,19 +6551,30 @@ index 6a9a0e1..fe60d0e 100644
      test_cases.emplace_back(new test_silu_back());
      test_cases.emplace_back(new test_sigmoid_back());
  
-@@ -15478,6 +15578,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15478,6 +15578,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      }
      test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 1, 512, 2048, {1, 1}, {1, 1}));
      test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F16, 1, 512, 2048, {1, 1}, {1, 1}));
-+    // reveries: gemm, F32 products of 512 tokens or more
++    // reveries: gemm, products of 9 tokens or more
 +    for (int64_t m : {512, 100, 33}) {
 +        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, m, 600, 3072, {1, 1}, {1, 1}));
 +    }
 +    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 128, 513, 64, {1, 1}, {1, 1}));
++    for (int64_t n : {9, 17, 64, 300}) {
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 512, n, 3072, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 37, n, 256, {1, 1}, {1, 1}));
++    }
++    for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_BF16}) {
++        for (int64_t m : {1, 3, 4, 8}) {
++            for (int64_t n : {9, 17, 700}) {
++                test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, m, n, 3072, {1, 1}, {1, 1}));
++            }
++        }
++    }
      test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 1, 509, 2051, {1, 1}, {1, 1}));
      test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F16, 1, 509, 2051, {1, 1}, {1, 1}));
      // f32 -> f16 convert of src1 with a launch range past INT_MAX (qwen4 PLE conv shape, n_tokens = 2048)
-@@ -15505,6 +15610,24 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15505,6 +15621,24 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
          }
      }
  
@@ -6588,7 +6599,7 @@ index 6a9a0e1..fe60d0e 100644
      // testing very large N
      test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 16, 2105344, 32, {1, 1}, {1, 1}));
  
-@@ -16723,6 +16846,26 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -16723,6 +16857,26 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      }
  
      // Large-k, including multi-row and ties (qwen4exp)
@@ -6615,7 +6626,7 @@ index 6a9a0e1..fe60d0e 100644
      test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 1024,  1, 1, 1 }, 1024));
      test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 2048,  2, 1, 1 }, 1024));
      test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, { 4096,  1, 1, 1 }, 2048));
-@@ -17186,6 +17329,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -17186,6 +17340,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 1, 1000, 256, 256, 2, GGML_TYPE_BF16));
      test_cases.emplace_back(new test_flash_attn_ext_kv_rows(64, 2, 1, 1000, 257, 256, 2, GGML_TYPE_BF16));
      test_cases.emplace_back(new test_flash_attn_ext_kv_rows(96, 2, 1, 1000, 512, 256, 2, GGML_TYPE_BF16));
@@ -6629,7 +6640,7 @@ index 6a9a0e1..fe60d0e 100644
      test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 1, 1000, 256, 256, 2, GGML_TYPE_F8_E4M3));
      test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 1, 1000, 257, 3, 2, GGML_TYPE_F8_E4M3, true, true));
      test_cases.emplace_back(new test_flash_attn_ext_kv_rows(64, 2, 1, 1000, 257, 256, 2, GGML_TYPE_F8_E4M3, true, true));
-@@ -19077,6 +19227,9 @@ static bool test_case_selected(const test_mode mode, const char * op_names_filte
+@@ -19077,6 +19238,9 @@ static bool test_case_selected(const test_mode mode, const char * op_names_filte
      return false;
  }
  
@@ -6639,7 +6650,7 @@ index 6a9a0e1..fe60d0e 100644
  static bool test_backend(ggml_backend_t backend, ggml_backend_dev_t dev, test_mode mode, const char * op_names_filter, const char * params_filter,
                           printer * output_printer, const char * test_file_path, int parallel_workers, const bool must_run) {
      std::vector<std::unique_ptr<test_case>> test_cases = make_test_cases(mode, params_filter, test_file_path);
-@@ -19144,7 +19297,7 @@ static bool test_backend(ggml_backend_t backend, ggml_backend_dev_t dev, test_mo
+@@ -19144,7 +19308,7 @@ static bool test_backend(ggml_backend_t backend, ggml_backend_dev_t dev, test_mo
              std::atomic<size_t> workers_started = 0;
  
              const auto & eval_worker = [&]() {
@@ -6648,7 +6659,7 @@ index 6a9a0e1..fe60d0e 100644
                  if (b == NULL) {
                      return;
                  }
-@@ -19327,6 +19480,7 @@ static void usage(char ** argv) {
+@@ -19327,6 +19491,7 @@ static void usage(char ** argv) {
      printf("                              full test case strings, and/or regexes matched against the op name\n");
      printf("  -b <backend>                run tests on the given backend (e.g. CPU, MTL0, CUDA0)\n");
      printf("  -p <params regex>           filter test cases by a regex matched against their params\n");
@@ -6656,7 +6667,7 @@ index 6a9a0e1..fe60d0e 100644
      printf("  --output <console|sql|csv>  output format (default: console)\n");
      printf("  --list-ops                  list all available GGML operations\n");
      printf("  --show-coverage             show test coverage\n");
-@@ -19380,6 +19534,13 @@ int main(int argc, char ** argv) {
+@@ -19380,6 +19545,13 @@ int main(int argc, char ** argv) {
                  usage(argv);
                  return 1;
              }
@@ -6670,7 +6681,7 @@ index 6a9a0e1..fe60d0e 100644
          } else if (strcmp(argv[i], "--output") == 0) {
              if (i + 1 < argc) {
                  if (!output_format_from_str(argv[++i], output_format)) {
-@@ -19471,7 +19632,7 @@ int main(int argc, char ** argv) {
+@@ -19471,7 +19643,7 @@ int main(int argc, char ** argv) {
              continue;
          }
  
