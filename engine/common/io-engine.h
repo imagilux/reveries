@@ -27,6 +27,7 @@ struct common_params_io_engine {
     common_io_switch prefetch_token  = COMMON_IO_AUTO;
     common_io_switch prefetch_prompt = COMMON_IO_AUTO;
     common_io_switch lookup_gpu      = COMMON_IO_AUTO;
+    common_io_switch gemv            = COMMON_IO_AUTO;
 
     uint32_t    kv_pool    = 8192;
     int64_t     kv_ram     = -1; // bytes for the rows of the KV cache, 0 = all, -1 = auto
@@ -50,6 +51,7 @@ struct common_params_io_engine {
     std::string why_kv_paging; // why these are off
     std::string why_prefetch_token;
     std::string why_prefetch_prompt;
+    std::string why_gemv;
     bool must_kv_paging       = false; // the user asked for these with =on
     bool must_prefetch_token  = false;
     bool must_prefetch_prompt = false;
@@ -99,6 +101,7 @@ struct common_io_pc {
     bool    drive          = true;  // experts can be read from the model file when they are needed
     int64_t kv_drive       = -1;    // bytes free for a file of KV rows, -1 = not possible
     std::string kv_why;             // why not
+    bool    gemv           = false; // a GPU has decode kernels tuned for it
 };
 
 struct common_io_model {

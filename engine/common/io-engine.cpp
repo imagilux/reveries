@@ -218,6 +218,12 @@ static const io_option io_options[] = {
             return std::string(io.lookup_gpu == COMMON_IO_AUTO || io.lookup_both ? "auto" : io.lookup_gpu == COMMON_IO_ON ? "gpu" : "cpu");
         },
     },
+    {
+        "gemv", "auto|on|off",
+        "decode kernels tuned for the GPU (RDNA4), for passes of one and two tokens (the draft head checks two). auto: on where the GPU has them",
+        [](common_params_io_engine & io, const std::string & v) { return parse_switch(io.gemv, v); },
+        [](const common_params_io_engine & io) { return std::string(switch_str(io.gemv)); },
+    },
 };
 
 common_params_io_engine common_io_engine_parse(const std::string & value) {
@@ -358,6 +364,7 @@ llama_io_engine_params common_io_engine_to_llama(const common_params_io_engine &
     res.kv_dir          = io.kv_dir.empty() ? nullptr : io.kv_dir.c_str();
     res.expert_ram      = (size_t) std::max<int64_t>(io.expert_ram, 0);
     res.expert_heat     = io.expert_heat.empty() ? nullptr : io.expert_heat.c_str();
+    res.gemv            = io.gemv != COMMON_IO_OFF;
     return res;
 }
 
@@ -1333,6 +1340,8 @@ common_io_pc io_find_pc(const common_params & params, const io_meter & meter, co
             pc.pinned_max = std::max<int64_t>((int64_t) ram_total/2 - 2*GiB, 1);
         }
         pc.gpu_lookup = pc.gpu_lookup && reg == "CUDA";
+        auto * gemv = (bool (*)(ggml_backend_dev_t)) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_dev_gemv");
+        pc.gemv = pc.gemv || (gemv != nullptr && gemv(dev));
         IO_INF("%s: %s, %s of %s free%s", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev), size_str((int64_t) free).c_str(), size_str((int64_t) total).c_str(),
             loaded ? " beside the model" : "");
     }
@@ -1467,6 +1476,11 @@ void common_io_engine_plan(common_params & params) {
     if (pc.gpus.size() != 1) {
         pc.kv_why = "it needs one GPU";
     }
+    io.why_gemv = pc.gemv ? "" : "no GPU here has tuned kernels";
+    if (io.gemv == COMMON_IO_ON && !pc.gemv) {
+        IO_WRN("gemv=on is not possible, it is off: %s", io.why_gemv.c_str());
+    }
+    io.gemv = io.gemv != COMMON_IO_OFF && pc.gemv ? COMMON_IO_ON : COMMON_IO_OFF;
 
     const common_io_plan plan = common_io_engine_decide(wish, pc, facts, [&](const common_io_sizes & s, common_io_need & n) { return meter.measure(s, n); });
 
@@ -1601,8 +1615,10 @@ void common_io_engine_report(const common_params & params, const llama_context *
     if (!io.reveries) {
         return;
     }
+    const std::string gemv = io.gemv != COMMON_IO_OFF ? "decode kernels tuned for the GPU" : io.why_gemv.empty() ? "off" : "off: " + io.why_gemv;
     if (!io.idle.empty()) {
         IO_INF("reveries has nothing to move: %s", io.idle.c_str());
+        IO_INF("  %-16s %s", "gemv", gemv.c_str());
         return;
     }
     const llama_io_engine_info info = llama_get_io_engine_info(ctx);
@@ -1655,6 +1671,7 @@ void common_io_engine_report(const common_params & params, const llama_context *
     const std::string kv_file = info.kv_slots > 0 ? string_format(", %u of %u entries per layer, the others in a file in %s", info.kv_slots, info.kv_rows, info.kv_dir.c_str()) : "";
     line("kv-paging",       info.kv_paging, string_format("room for %u tokens, %s of it in RAM%s", llama_n_ctx(ctx), size_str(kv_ram).c_str(), kv_file.c_str()), io.why_kv_paging, info.why_kv_paging, io.must_kv_paging);
     IO_INF("  %-16s %s%s", "lookup", info.lookup_device ? "gpu" : "cpu", io.lookup_both && io.tune && params.warmup ? ", the trial after loading also tries the other" : "");
+    IO_INF("  %-16s %s", "gemv", gemv.c_str());
     if (io.cache_routing > 0.0f) {
         IO_WRN("  %-16s %g%%: the answers are not those of the model", "cache-routing", 100.0*io.cache_routing);
     }
