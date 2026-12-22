@@ -269,6 +269,113 @@ static __global__ void kv_score_kernel(
     }
 }
 
+// the same scores for one or two tokens: a thread per key, the
+// blocks walk the tiles, the next tile loads during this one
+template <int T>
+static __global__ void __launch_bounds__(KV_SCORE_KEYS) kv_score_walk_kernel(
+        const float * q, const half * keys, const float * w, const int32_t * pos, const uint32_t * bits, const int32_t * toks, float * scores,
+        const int64_t n_kv, const int n_tokens) {
+    constexpr int N_LOADS = KV_N_EMBD/8;
+
+    __shared__ half2  s_keys[KV_SCORE_KEYS][KV_N_EMBD/2 + 1];
+    __shared__ float2 s_q[KV_N_HEAD][T][KV_N_EMBD/2];
+
+    const int     tid     = threadIdx.x;
+    const int64_t n_tiles = n_kv/KV_SCORE_KEYS;
+
+#pragma unroll
+    for (int i = tid; i < KV_N_HEAD*T*(KV_N_EMBD/4); i += KV_SCORE_KEYS) {
+        const int head = i / (T*(KV_N_EMBD/4));
+        const int tok  = i / (KV_N_EMBD/4) % T;
+        const int col  = i % (KV_N_EMBD/4);
+        float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (tok < n_tokens) {
+            v = ((const float4 *) (q + ((int64_t) tok*KV_N_HEAD + head)*KV_N_EMBD))[col];
+        }
+        s_q[head][tok][2*col + 0] = make_float2(v.x, v.y);
+        s_q[head][tok][2*col + 1] = make_float2(v.z, v.w);
+    }
+
+    int4 xs[N_LOADS];
+    auto load = [&](const int64_t tile) {
+#pragma unroll
+        for (int u = 0; u < N_LOADS; ++u) {
+            const int i = tid + u*KV_SCORE_KEYS;
+            xs[u] = ((const int4 *) (keys + (tile*KV_SCORE_KEYS + i/(KV_N_EMBD/8))*KV_N_EMBD))[i % (KV_N_EMBD/8)];
+        }
+    };
+    int64_t tile = blockIdx.x;
+    if (tile < n_tiles) {
+        load(tile);
+    }
+    for (; tile < n_tiles; tile += gridDim.x) {
+        const int64_t key0 = tile*KV_SCORE_KEYS;
+        uint32_t any = 0;
+#pragma unroll
+        for (int i = 0; i < T; ++i) {
+            if (i < n_tokens) {
+                const uint32_t * b = bits + toks[2*i + 1]*(n_kv/32) + key0/32;
+                any |= b[0] | b[1];
+            }
+        }
+        __syncthreads(); // the last tile is read
+#pragma unroll
+        for (int u = 0; u < N_LOADS; ++u) {
+            const int i = tid + u*KV_SCORE_KEYS;
+            const half2 * h = (const half2 *) &xs[u];
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                s_keys[i / (KV_N_EMBD/8)][4*(i % (KV_N_EMBD/8)) + c] = h[c];
+            }
+        }
+        __syncthreads();
+        if (tile + gridDim.x < n_tiles) {
+            load(tile + gridDim.x);
+        }
+        if (any == 0) {
+            for (int i = tid; i < T*KV_SCORE_KEYS; i += KV_SCORE_KEYS) {
+                if (i/KV_SCORE_KEYS < n_tokens) {
+                    scores[(int64_t) (i/KV_SCORE_KEYS)*n_kv + key0 + i%KV_SCORE_KEYS] = -INFINITY;
+                }
+            }
+            continue;
+        }
+
+        // as in kv_score_kernel, for each token and head
+        float qk[T][KV_N_HEAD] = { { 0.0f } };
+#pragma unroll 8
+        for (int c = 0; c < KV_N_EMBD/2; ++c) {
+            const float2 k_val = __half22float2(s_keys[tid][c]);
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+#pragma unroll
+                for (int h = 0; h < KV_N_HEAD; ++h) {
+                    const float2 q_val = s_q[h][t][c];
+                    qk[t][h] = fmaf(k_val.x, q_val.x, qk[t][h]);
+                    qk[t][h] = fmaf(k_val.y, q_val.y, qk[t][h]);
+                }
+            }
+        }
+
+        const int64_t cell = key0 + tid;
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            if (t < n_tokens) {
+                const float   * wt = w    + (int64_t) t*KV_N_HEAD;
+                const int32_t * tt = toks + (int64_t) t*2;
+                const uint32_t * b = bits + tt[1]*(n_kv/32);
+                float score = 0.0f;
+#pragma unroll
+                for (int h = 0; h < KV_N_HEAD; ++h) {
+                    score += fmaxf(qk[t][h], 0.0f)*wt[h];
+                }
+                const bool visible = ((b[cell/32] >> (cell%32)) & 1) && pos[cell] <= tt[0];
+                scores[(int64_t) t*n_kv + cell] = visible ? score : -INFINITY;
+            }
+        }
+    }
+}
+
 // keys that sort like the floats
 static __device__ __forceinline__ uint32_t kv_order(const float x) {
     const uint32_t bits = __float_as_uint(x);
@@ -574,11 +681,12 @@ void ggml_cuda_kv_select(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         const int32_t * td = toks + 2*i;
         const int64_t num_blocks = n_kv/KV_SCORE_KEYS;
 
+        const int n_walk = (int) std::min<int64_t>(num_blocks, 2048);
         if (n == 1) {
-            kv_score_kernel<1, 64><<<dim3(num_blocks, 1), 64, 0, stream>>>(
+            kv_score_walk_kernel<1><<<n_walk, KV_SCORE_KEYS, 0, stream>>>(
                 qd, (const half *) keys->data, wd, pos, bits, td, scores, n_kv, n);
         } else if (n == 2) {
-            kv_score_kernel<2, 128><<<dim3(num_blocks, 1), 128, 0, stream>>>(
+            kv_score_walk_kernel<2><<<n_walk, KV_SCORE_KEYS, 0, stream>>>(
                 qd, (const half *) keys->data, wd, pos, bits, td, scores, n_kv, n);
         } else {
             kv_score_kernel<8, 256><<<dim3(num_blocks, (n + 7)/8), 256, 0, stream>>>(
