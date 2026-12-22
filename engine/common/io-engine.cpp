@@ -238,6 +238,12 @@ static const io_option io_options[] = {
         [](const common_params_io_engine & io) { return std::string(switch_str(io.ram_lock)); },
     },
     {
+        "cpu-share", "auto|on|off",
+        "the CPU computes the experts that the GPU cache misses, instead of copying them over a slow link: faster writing, but prompts are then read by the CPU too. auto: on below 12 GB/s from RAM to the GPU, measured at the start (--moe-cache-cpu-share sets a share by hand)",
+        [](common_params_io_engine & io, const std::string & v) { return parse_switch(io.cpu_share, v); },
+        [](const common_params_io_engine & io) { return std::string(switch_str(io.cpu_share)); },
+    },
+    {
         "fuse", "auto|on|off",
         "fuse a product with its bias, and softplus with its multiplication, also in passes of two tokens (the draft head checks two), as llama.cpp does for one; "
         "and the soft clamp and squared ReLU of the experts into one pass, in prompts into the quantization of the next product. The numbers stay the same. auto: on",
@@ -1360,6 +1366,39 @@ bool io_skip_gpus(const io_meter & meter, common_params & params) {
 }
 
 // what the PC has free
+// GB/s of a copy from pinned RAM to the GPU, 0 if not measured
+static double io_link_gbps(ggml_backend_dev_t dev) {
+    ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(dev);
+    if (host_buft == nullptr) {
+        return 0.0;
+    }
+    const size_t size = 64*MiB;
+    ggml_backend_buffer_t host = ggml_backend_buft_alloc_buffer(host_buft, size);
+    ggml_backend_buffer_t gpu  = host ? ggml_backend_buft_alloc_buffer(ggml_backend_dev_buffer_type(dev), size) : nullptr;
+    double best = 0.0;
+    if (gpu != nullptr) {
+        const ggml_init_params ip = { ggml_tensor_overhead(), nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
+        ggml_tensor * t = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, (int64_t) size);
+        if (ggml_backend_tensor_alloc(gpu, t, ggml_backend_buffer_get_base(gpu)) == GGML_STATUS_SUCCESS) {
+            void * src = ggml_backend_buffer_get_base(host);
+            memset(src, 1, size);
+            for (int i = 0; i < 4; i++) {
+                const int64_t t0 = ggml_time_us();
+                ggml_backend_tensor_set(t, src, 0, size);
+                const int64_t us = std::max<int64_t>(ggml_time_us() - t0, 1);
+                best = i == 0 ? 0.0 : std::max(best, (double) size/1e3/us); // the first one sets up
+            }
+        }
+        ggml_free(ctx);
+        ggml_backend_buffer_free(gpu);
+    }
+    if (host != nullptr) {
+        ggml_backend_buffer_free(host);
+    }
+    return best;
+}
+
 common_io_pc io_find_pc(const common_params & params, const io_meter & meter, const common_io_need * loaded) {
     common_io_pc pc;
     pc.ram        = (int64_t) llama_get_memory_available();
@@ -1383,8 +1422,12 @@ common_io_pc io_find_pc(const common_params & params, const io_meter & meter, co
         pc.gpu_lookup = pc.gpu_lookup && reg == "CUDA";
         auto * gemv = (bool (*)(ggml_backend_dev_t)) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_dev_gemv");
         pc.gemv = pc.gemv || (gemv != nullptr && gemv(dev));
-        IO_INF("%s: %s, %s of %s free%s", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev), size_str((int64_t) free).c_str(), size_str((int64_t) total).c_str(),
-            loaded ? " beside the model" : "");
+        const double gbps = loaded || pc.gpu_shares_ram ? 0.0 : io_link_gbps(dev);
+        if (gbps > 0.0) {
+            pc.link_gbps = pc.link_gbps > 0.0 ? std::min(pc.link_gbps, gbps) : gbps;
+        }
+        IO_INF("%s: %s, %s of %s free%s%s", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev), size_str((int64_t) free).c_str(), size_str((int64_t) total).c_str(),
+            loaded ? " beside the model" : "", gbps > 0.0 ? string_format(", %.1f GB/s from RAM", gbps).c_str() : "");
     }
 #if defined(__linux__)
     struct rlimit rl;
@@ -1444,6 +1487,27 @@ int64_t io_kv_drive(const std::string &, std::string & why) {
 #endif
 
 } // namespace
+
+float common_io_engine_cpu_share(const common_params_io_engine & io, const common_io_pc & pc, std::string & why) {
+    // below this, the CPU computing from RAM writes faster than
+    // copies (RX 6600, 6.7 GB/s: 17.8 against 10.3 tok/s)
+    constexpr double slow_gbps = 12.0;
+    const bool slow = pc.link_gbps > 0.0 && pc.link_gbps < slow_gbps;
+    if (io.cpu_share == COMMON_IO_OFF) {
+        why = "switched off";
+        return 0.0f;
+    }
+    if (pc.gpu_shares_ram || !pc.pinned) {
+        why = pc.gpu_shares_ram ? "the GPU shares the RAM" : "the GPUs cannot copy from pinned RAM";
+        return 0.0f;
+    }
+    if (io.cpu_share == COMMON_IO_AUTO && !slow) {
+        why = pc.link_gbps > 0.0 ? string_format("the link to the GPU is fast (%.1f GB/s)", pc.link_gbps) : "the link to the GPU was not measured";
+        return 0.0f;
+    }
+    why = pc.link_gbps > 0.0 ? string_format("%s (%.1f GB/s)", slow ? "the link to the GPU is slow" : "switched on", pc.link_gbps) : "switched on";
+    return 1.0f;
+}
 
 struct common_io_engine_state {
     common_params   params; // as the user gave them
@@ -1546,6 +1610,19 @@ void common_io_engine_plan(common_params & params) {
     }
     io.gemm = io.gemm != COMMON_IO_OFF && pc.gemv ? COMMON_IO_ON : COMMON_IO_OFF;
     io.fuse = io.fuse != COMMON_IO_OFF ? COMMON_IO_ON : COMMON_IO_OFF;
+
+    // cpu-share: a share given by hand stays
+    if (keep.cpu_share) {
+        io.why_cpu_share = "given by hand (--moe-cache-cpu-share)";
+        io.cpu_share = params.moe_cache_cpu_share > 0.0f ? COMMON_IO_ON : COMMON_IO_OFF;
+    } else {
+        const bool wanted = io.cpu_share == COMMON_IO_ON;
+        params.moe_cache_cpu_share = common_io_engine_cpu_share(io, pc, io.why_cpu_share);
+        if (wanted && params.moe_cache_cpu_share == 0.0f) {
+            IO_WRN("cpu-share=on is not possible, it is off: %s", io.why_cpu_share.c_str());
+        }
+        io.cpu_share = params.moe_cache_cpu_share > 0.0f ? COMMON_IO_ON : COMMON_IO_OFF;
+    }
 
     const common_io_plan plan = common_io_engine_decide(wish, pc, facts, [&](const common_io_sizes & s, common_io_need & n) { return meter.measure(s, n); });
 
@@ -1696,11 +1773,16 @@ void common_io_engine_report(const common_params & params, const llama_context *
     const std::string gemv = io.gemv != COMMON_IO_OFF ? "decode kernels tuned for the GPU" : io.why_gemv.empty() ? "off" : "off: " + io.why_gemv;
     const std::string gemm = io.gemm != COMMON_IO_OFF ? "prompt kernels tuned for the GPU" : io.why_gemm.empty() ? "off" : "off: " + io.why_gemm;
     const char * fuse = io.fuse == COMMON_IO_OFF ? "off: switched off" : "products with a bias and softplus also for two tokens, the expert activations";
+    const std::string share = params.moe_cache_cpu_share > 0.0f ?
+        string_format("%.2f, %s: the CPU computes the missing experts, and reads prompts too (cpu-share=off reads them faster)",
+            (double) params.moe_cache_cpu_share, io.why_cpu_share.c_str()) :
+        "off: " + io.why_cpu_share;
     if (!io.idle.empty()) {
         IO_INF("reveries has nothing to move: %s", io.idle.c_str());
         IO_INF("  %-16s %s", "gemv", gemv.c_str());
         IO_INF("  %-16s %s", "gemm", gemm.c_str());
         IO_INF("  %-16s %s", "fuse", fuse);
+        IO_INF("  %-16s %s", "cpu-share", share.c_str());
         return;
     }
     const llama_io_engine_info info = llama_get_io_engine_info(ctx);
@@ -1763,6 +1845,7 @@ void common_io_engine_report(const common_params & params, const llama_context *
     IO_INF("  %-16s %s", "gemv", gemv.c_str());
     IO_INF("  %-16s %s", "gemm", gemm.c_str());
     IO_INF("  %-16s %s", "fuse", fuse);
+    IO_INF("  %-16s %s", "cpu-share", share.c_str());
     if (io.cache_routing > 0.0f) {
         IO_WRN("  %-16s %g%%: the answers are not those of the model", "cache-routing", 100.0*io.cache_routing);
     }

@@ -31,6 +31,7 @@ struct common_params_io_engine {
     common_io_switch gemm            = COMMON_IO_AUTO;
     common_io_switch ram_lock        = COMMON_IO_AUTO;
     common_io_switch fuse            = COMMON_IO_AUTO;
+    common_io_switch cpu_share       = COMMON_IO_AUTO;
 
     uint32_t    kv_pool    = 8192;
     int64_t     kv_ram     = -1; // bytes for the rows of the KV cache, 0 = all, -1 = auto
@@ -57,6 +58,7 @@ struct common_params_io_engine {
     std::string why_gemv;
     std::string why_gemm;
     std::string why_ram_lock;
+    std::string why_cpu_share;
     bool must_kv_paging       = false; // the user asked for these with =on
     bool must_prefetch_token  = false;
     bool must_prefetch_prompt = false;
@@ -110,7 +112,11 @@ struct common_io_pc {
     int64_t memlock        = -1;    // bytes that may be locked in RAM, -1 = no limit
     int     vm_move_locked = -1;    // vm.compact_unevictable_allowed, -1 = unknown
     int     vm_compact_bg  = -1;    // vm.compaction_proactiveness, -1 = unknown
+    double  link_gbps      = 0.0;   // slowest copy from RAM to a GPU, GB/s, 0 = unknown
 };
+
+// the share of missing experts that the CPU computes, and why
+float common_io_engine_cpu_share(const common_params_io_engine & io, const common_io_pc & pc, std::string & why);
 
 struct common_io_model {
     uint32_t n_expert    = 0;

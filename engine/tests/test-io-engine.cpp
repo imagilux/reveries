@@ -43,13 +43,14 @@ static void test_options() {
         CHECK(io.reveries && io.warnings.empty() && io.kv_paging == COMMON_IO_AUTO && io.expert_ram == -1 && io.kv_pool == 8192 && io.gemv == COMMON_IO_AUTO, "reveries");
         CHECK(common_io_engine_to_llama(io).gemv, "gemv=auto asks the GPU for its kernels");
         CHECK(io.gemm == COMMON_IO_AUTO && common_io_engine_to_llama(io).gemm, "gemm=auto asks the GPU for its kernels");
+        CHECK(io.cpu_share == COMMON_IO_AUTO, "cpu-share=auto");
         CHECK(io.ram_lock == COMMON_IO_AUTO && !common_io_engine_to_llama(io).ram_lock, "ram-lock=auto waits for the plan");
         CHECK(io.fuse == COMMON_IO_AUTO && common_io_engine_to_llama(io).fuse, "fuse=auto fuses");
         CHECK(common_io_engine_str(io) == "reveries", "%s", common_io_engine_str(io).c_str());
     }
     {
         // spaces and line breaks, e.g. from a folded yaml text
-        const auto io = common_io_engine_parse(" Reveries ,\n  kv-paging=on, prefetch_token=off ,prefetch-prompt=true,kv-pool=4096, expert-ram=32G,expert-heat=/state/uses,lookup=cpu, gemv=off, gemm=off, ram-lock=off, fuse=off,");
+        const auto io = common_io_engine_parse(" Reveries ,\n  kv-paging=on, prefetch_token=off ,prefetch-prompt=true,kv-pool=4096, expert-ram=32G,expert-heat=/state/uses,lookup=cpu, gemv=off, gemm=off, ram-lock=off, fuse=off, cpu-share=on,");
         CHECK(io.reveries && io.warnings.empty(), "%s", join(io.warnings).c_str());
         CHECK(io.kv_paging == COMMON_IO_ON && io.prefetch_token == COMMON_IO_OFF && io.prefetch_prompt == COMMON_IO_ON && io.lookup_gpu == COMMON_IO_OFF && io.gemv == COMMON_IO_OFF, "switches");
         CHECK(io.kv_pool == 4096 && io.expert_ram == 32*GiB && io.expert_heat == "/state/uses", "values");
@@ -60,6 +61,7 @@ static void test_options() {
         CHECK(p.kv_ram == 0.0f && p.kv_dir == nullptr, "no KV file");
         CHECK(!p.gemv, "gemv=off");
         CHECK(!p.gemm, "gemm=off");
+        CHECK(io.cpu_share == COMMON_IO_ON, "cpu-share=on");
         CHECK(io.ram_lock == COMMON_IO_OFF && !p.ram_lock, "ram-lock=off");
         CHECK(io.fuse == COMMON_IO_OFF && !p.fuse, "fuse=off");
     }
@@ -94,7 +96,7 @@ static void test_options() {
     // mistakes give a warning, the default stays
     for (const char * bad : { "kv-paging=maybe", "kv-paging=2", "kv-paging=", "kv-pool=-1", "kv-pool=many", "kv-pool=99999", "kv-pool=", "expert-ram=0", "expert-ram=lots", "expert-ram=-5G", "expert-ram=32X", "expert-ram=", "expert-ram=nan",
             "expert-heat=", "lookup=tpu", "prefetch-token=ja", "kv-pageing=on", "expert-ram", "expert-heat", "=on", "=",
-            "gemv=fast", "gemv=", "gemm=fast", "gemm=", "ram-lock=sometimes", "ram-lock=", "fuse=more", "fuse=", "cache-routing", "cache-routing=", "cache-routing=-5%", "cache-routing=150%", "cache-routing=lots", "cache-routing=10x", "cache-routing=on" }) {
+            "gemv=fast", "gemv=", "gemm=fast", "gemm=", "cpu-share=half", "cpu-share=", "ram-lock=sometimes", "ram-lock=", "fuse=more", "fuse=", "cache-routing", "cache-routing=", "cache-routing=-5%", "cache-routing=150%", "cache-routing=lots", "cache-routing=10x", "cache-routing=on" }) {
         const auto io = common_io_engine_parse(std::string("reveries,") + bad);
         std::string name = bad;
         name = name.substr(0, name.find('='));
@@ -249,6 +251,31 @@ static void check_plan(const common_io_wish & wish, const common_io_pc & pc, fak
     }
     CHECK(!wish.draft || s.draft || mentions(plan.warnings, "draft model"), "%s", info.c_str());
     CHECK(!s.one_tensor || (s.prefetch_prompt && !s.two_layers), "%s", info.c_str());
+    // cpu-share: on a slow link the CPU computes the misses
+    {
+        common_params_io_engine io = common_io_engine_parse("reveries");
+        common_io_pc pc;
+        std::string why;
+        pc.link_gbps = 6.7;
+        CHECK(common_io_engine_cpu_share(io, pc, why) == 1.0f && why.find("slow") != std::string::npos, "cpu-share=auto on a slow link");
+        pc.link_gbps = 52.6;
+        CHECK(common_io_engine_cpu_share(io, pc, why) == 0.0f && why.find("fast") != std::string::npos, "cpu-share=auto on a fast link");
+        pc.link_gbps = 0.0;
+        CHECK(common_io_engine_cpu_share(io, pc, why) == 0.0f && why.find("not measured") != std::string::npos, "cpu-share=auto without a measurement");
+        io.cpu_share = COMMON_IO_ON;
+        pc.link_gbps = 52.6;
+        CHECK(common_io_engine_cpu_share(io, pc, why) == 1.0f, "cpu-share=on on a fast link");
+        pc.gpu_shares_ram = true;
+        CHECK(common_io_engine_cpu_share(io, pc, why) == 0.0f && why.find("shares the RAM") != std::string::npos, "cpu-share=on with an integrated GPU");
+        pc.gpu_shares_ram = false;
+        pc.pinned = false;
+        CHECK(common_io_engine_cpu_share(io, pc, why) == 0.0f, "cpu-share=on without pinned RAM");
+        pc.pinned = true;
+        pc.link_gbps = 6.7;
+        io.cpu_share = COMMON_IO_OFF;
+        CHECK(common_io_engine_cpu_share(io, pc, why) == 0.0f && why == "switched off", "cpu-share=off on a slow link");
+    }
+
     // a KV file: on a drive, with paging, and with a warning
     CHECK(s.kv_share == 0.0 || (s.kv_share > 0.0 && s.kv_share < 1.0 && s.kv_paging && pc.kv_drive >= 0), "%s", info.c_str());
     CHECK(s.kv_share == 0.0 || wish.io.kv_ram > 0 || (wish.n_ctx > 0 && mentions(plan.warnings, "the KV cache does not fit in the RAM")), "%s", info.c_str());
