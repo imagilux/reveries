@@ -22,6 +22,7 @@
 #if defined(__linux__)
 #include <fcntl.h>
 #include <linux/magic.h>
+#include <sys/resource.h>
 #include <sys/statfs.h>
 #include <unistd.h>
 #endif
@@ -224,6 +225,12 @@ static const io_option io_options[] = {
         [](common_params_io_engine & io, const std::string & v) { return parse_switch(io.gemv, v); },
         [](const common_params_io_engine & io) { return std::string(switch_str(io.gemv)); },
     },
+    {
+        "ram-lock", "auto|on|off",
+        "lock the experts in pinned RAM, so that the system does not swap or move them while the GPU reads them (a move stops the GPU). auto: on where the lock limit allows it (ulimit -l)",
+        [](common_params_io_engine & io, const std::string & v) { return parse_switch(io.ram_lock, v); },
+        [](const common_params_io_engine & io) { return std::string(switch_str(io.ram_lock)); },
+    },
 };
 
 common_params_io_engine common_io_engine_parse(const std::string & value) {
@@ -365,6 +372,7 @@ llama_io_engine_params common_io_engine_to_llama(const common_params_io_engine &
     res.expert_ram      = (size_t) std::max<int64_t>(io.expert_ram, 0);
     res.expert_heat     = io.expert_heat.empty() ? nullptr : io.expert_heat.c_str();
     res.gemv            = io.gemv != COMMON_IO_OFF;
+    res.ram_lock        = io.ram_lock == COMMON_IO_ON;
     return res;
 }
 
@@ -860,6 +868,23 @@ struct io_planner {
         }
         s.expert_ram = s.mapped ? limit : 0;
         s.direct_io = known && 2*experts + rest + prompts + ram_reserve > pc.ram;
+
+        // lock the experts in pinned RAM: no swap, no moves
+        const int64_t in_ram = !s.mapped ? experts : s.expert_ram;
+        s.ram_lock = false;
+        if (in_ram <= 0) {
+            plan.why_ram_lock = "the experts are not in pinned RAM";
+        } else if (wish.io.ram_lock == COMMON_IO_OFF) {
+            plan.why_ram_lock = "switched off";
+        } else if (pc.memlock >= 0 && pc.memlock < in_ram) {
+            plan.why_ram_lock = "the lock limit is " + size_str(pc.memlock) + " (ulimit -l), the experts need " + size_str(in_ram);
+        } else {
+            s.ram_lock = true;
+            plan.why_ram_lock.clear();
+        }
+        if (wish.io.ram_lock == COMMON_IO_ON && !s.ram_lock) {
+            warn("ram-lock=on is not possible: " + plan.why_ram_lock);
+        }
         const bool pinned = !s.mapped || s.expert_ram > 0;
         if (!pinned && s.prefetch_prompt) {
             s.prefetch_prompt = false;
@@ -1135,6 +1160,7 @@ void io_apply(common_params & params, const common_io_sizes & s, const common_io
     io.lookup_gpu      = s.lookup_gpu      ? COMMON_IO_ON : COMMON_IO_OFF;
     io.lookup_both     = s.lookup_gpu && s.prefetch_token;
     io.expert_ram      = s.expert_ram;
+    io.ram_lock        = s.ram_lock ? COMMON_IO_ON : COMMON_IO_OFF;
 }
 
 // the draft head of the model, or one in a file of its own
@@ -1345,6 +1371,24 @@ common_io_pc io_find_pc(const common_params & params, const io_meter & meter, co
         IO_INF("%s: %s, %s of %s free%s", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev), size_str((int64_t) free).c_str(), size_str((int64_t) total).c_str(),
             loaded ? " beside the model" : "");
     }
+#if defined(__linux__)
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
+        pc.memlock = (int64_t) rl.rlim_cur;
+    }
+    const auto read_int = [](const char * path) {
+        int v = -1;
+        if (FILE * f = fopen(path, "r")) {
+            if (fscanf(f, "%d", &v) != 1) {
+                v = -1;
+            }
+            fclose(f);
+        }
+        return v;
+    };
+    pc.vm_move_locked = read_int("/proc/sys/vm/compact_unevictable_allowed");
+    pc.vm_compact_bg  = read_int("/proc/sys/vm/compaction_proactiveness");
+#endif
     return pc;
 }
 
@@ -1484,6 +1528,18 @@ void common_io_engine_plan(common_params & params) {
 
     const common_io_plan plan = common_io_engine_decide(wish, pc, facts, [&](const common_io_sizes & s, common_io_need & n) { return meter.measure(s, n); });
 
+    // Linux moves pages that the GPU reads: each stops it
+    if (const int64_t in_ram = !plan.sizes.mapped ? plan.need.experts : plan.sizes.expert_ram; plan.idle.empty() && pc.ram > 0 && in_ram > 0 && 4*in_ram >= pc.ram) {
+        if (pc.vm_compact_bg > 0) {
+            IO_WRN("Linux compacts the RAM in the background (vm.compaction_proactiveness=%d) and moves pages that the GPU reads, "
+                   "each move stops the GPU, at times for seconds: 0 avoids it", pc.vm_compact_bg);
+        }
+        if (pc.vm_move_locked == 1) {
+            IO_WRN("%s", plan.sizes.ram_lock ? "Linux also moves locked pages (vm.compact_unevictable_allowed=1): 0 keeps the locked experts in place"
+                                             : "the experts are not locked in RAM: Linux can swap or move them while the GPU reads them");
+        }
+    }
+
     io.state                = std::make_shared<common_io_engine_state>(common_io_engine_state { params, wish, facts, pc });
     io.planned              = true;
     io.lowering             = params.fit_params;
@@ -1494,6 +1550,7 @@ void common_io_engine_plan(common_params & params) {
     io.why_kv_paging        = plan.why_kv_paging;
     io.why_prefetch_token   = plan.why_prefetch_token;
     io.why_prefetch_prompt  = plan.why_prefetch_prompt;
+    io.why_ram_lock         = plan.why_ram_lock;
     if (plan.idle.empty()) {
         io_apply(params, plan.sizes, wish);
         params.fit_params    = false; // the sizes are chosen, also those of --moe-cache-fit
@@ -1658,6 +1715,13 @@ void common_io_engine_report(const common_params & params, const llama_context *
         }
     } else {
         IO_INF("  %-16s %s", "expert-ram", params.load_mode == LLAMA_LOAD_MODE_MMAP ? "the system keeps in RAM what fits" : "all");
+    }
+    if (io.ram_lock != COMMON_IO_ON) {
+        IO_INF("  %-16s off: %s", "ram-lock", io.why_ram_lock.empty() ? "switched off" : io.why_ram_lock.c_str());
+    } else if (info.ram_locked > 0) {
+        IO_INF("  %-16s %s of experts locked in RAM", "ram-lock", size_str((int64_t) info.ram_locked).c_str());
+    } else {
+        IO_WRN("  %-16s the system did not lock the experts in RAM, see the warning above", "ram-lock");
     }
     std::string early;
     if (info.n_layer_known > 0) {

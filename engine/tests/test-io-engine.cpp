@@ -42,11 +42,12 @@ static void test_options() {
         const auto io = common_io_engine_parse("reveries");
         CHECK(io.reveries && io.warnings.empty() && io.kv_paging == COMMON_IO_AUTO && io.expert_ram == -1 && io.kv_pool == 8192 && io.gemv == COMMON_IO_AUTO, "reveries");
         CHECK(common_io_engine_to_llama(io).gemv, "gemv=auto asks the GPU for its kernels");
+        CHECK(io.ram_lock == COMMON_IO_AUTO && !common_io_engine_to_llama(io).ram_lock, "ram-lock=auto waits for the plan");
         CHECK(common_io_engine_str(io) == "reveries", "%s", common_io_engine_str(io).c_str());
     }
     {
         // spaces and line breaks, e.g. from a folded yaml text
-        const auto io = common_io_engine_parse(" Reveries ,\n  kv-paging=on, prefetch_token=off ,prefetch-prompt=true,kv-pool=4096, expert-ram=32G,expert-heat=/state/uses,lookup=cpu, gemv=off,");
+        const auto io = common_io_engine_parse(" Reveries ,\n  kv-paging=on, prefetch_token=off ,prefetch-prompt=true,kv-pool=4096, expert-ram=32G,expert-heat=/state/uses,lookup=cpu, gemv=off, ram-lock=off,");
         CHECK(io.reveries && io.warnings.empty(), "%s", join(io.warnings).c_str());
         CHECK(io.kv_paging == COMMON_IO_ON && io.prefetch_token == COMMON_IO_OFF && io.prefetch_prompt == COMMON_IO_ON && io.lookup_gpu == COMMON_IO_OFF && io.gemv == COMMON_IO_OFF, "switches");
         CHECK(io.kv_pool == 4096 && io.expert_ram == 32*GiB && io.expert_heat == "/state/uses", "values");
@@ -56,6 +57,7 @@ static void test_options() {
         CHECK(p.reveries && p.kv_paging == 1 && !p.prefetch_token && p.prefetch_prompt && p.kv_pool == 4096 && p.expert_ram == (size_t) (32*GiB) && std::string(p.expert_heat) == "/state/uses", "params");
         CHECK(p.kv_ram == 0.0f && p.kv_dir == nullptr, "no KV file");
         CHECK(!p.gemv, "gemv=off");
+        CHECK(io.ram_lock == COMMON_IO_OFF && !p.ram_lock, "ram-lock=off");
     }
     {
         auto io = common_io_engine_parse("reveries,kv-ram=4G,kv-dir=/data/kv");
@@ -88,7 +90,7 @@ static void test_options() {
     // mistakes give a warning, the default stays
     for (const char * bad : { "kv-paging=maybe", "kv-paging=2", "kv-paging=", "kv-pool=-1", "kv-pool=many", "kv-pool=99999", "kv-pool=", "expert-ram=0", "expert-ram=lots", "expert-ram=-5G", "expert-ram=32X", "expert-ram=", "expert-ram=nan",
             "expert-heat=", "lookup=tpu", "prefetch-token=ja", "kv-pageing=on", "expert-ram", "expert-heat", "=on", "=",
-            "gemv=fast", "gemv=", "cache-routing", "cache-routing=", "cache-routing=-5%", "cache-routing=150%", "cache-routing=lots", "cache-routing=10x", "cache-routing=on" }) {
+            "gemv=fast", "gemv=", "ram-lock=sometimes", "ram-lock=", "cache-routing", "cache-routing=", "cache-routing=-5%", "cache-routing=150%", "cache-routing=lots", "cache-routing=10x", "cache-routing=on" }) {
         const auto io = common_io_engine_parse(std::string("reveries,") + bad);
         std::string name = bad;
         name = name.substr(0, name.find('='));
@@ -268,6 +270,22 @@ static void test_known() {
         CHECK(plan.idle.empty() && plan.sizes.kv_paging && plan.sizes.prefetch_token && plan.sizes.prefetch_prompt && plan.sizes.two_layers && !plan.sizes.mapped && plan.sizes.expert_ram == 0, "%s", join(plan.warnings).c_str());
         CHECK(plan.sizes.n_ctx >= 262144 && plan.sizes.n_ubatch == 4096 && plan.sizes.cache > GiB, "ctx %u, ubatch %u, cache %" PRId64, plan.sizes.n_ctx, plan.sizes.n_ubatch, plan.sizes.cache/MiB);
         CHECK(plan.sizes.prompt_ram < 8*GiB, "%" PRId64, plan.sizes.prompt_ram/MiB);
+        CHECK(plan.sizes.ram_lock && plan.why_ram_lock.empty(), "no lock limit: the experts in RAM are locked, %s", plan.why_ram_lock.c_str());
+        {
+            // a lock limit below the experts: not locked, and =on warns
+            common_io_pc limited = pc;
+            limited.memlock = 8*GiB;
+            fake fl { nano, limited };
+            const auto lim = decide(open, limited, fl);
+            CHECK(!lim.sizes.ram_lock && lim.why_ram_lock.find("ulimit -l") != std::string::npos && lim.warnings.empty(), "%s | %s", lim.why_ram_lock.c_str(), join(lim.warnings).c_str());
+            common_io_wish w = open;
+            w.io.ram_lock = COMMON_IO_ON;
+            const auto forced = decide(w, limited, fl);
+            CHECK(!forced.sizes.ram_lock && mentions(forced.warnings, "ram-lock=on is not possible"), "%s", join(forced.warnings).c_str());
+            w.io.ram_lock = COMMON_IO_OFF;
+            const auto off = decide(w, pc, f);
+            CHECK(!off.sizes.ram_lock && off.why_ram_lock == "switched off" && off.warnings.empty(), "%s", join(off.warnings).c_str());
+        }
 
         // a size that is given comes before one that is not
         common_io_wish w = open;

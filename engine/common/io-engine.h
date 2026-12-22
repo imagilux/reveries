@@ -28,6 +28,7 @@ struct common_params_io_engine {
     common_io_switch prefetch_prompt = COMMON_IO_AUTO;
     common_io_switch lookup_gpu      = COMMON_IO_AUTO;
     common_io_switch gemv            = COMMON_IO_AUTO;
+    common_io_switch ram_lock        = COMMON_IO_AUTO;
 
     uint32_t    kv_pool    = 8192;
     int64_t     kv_ram     = -1; // bytes for the rows of the KV cache, 0 = all, -1 = auto
@@ -52,6 +53,7 @@ struct common_params_io_engine {
     std::string why_prefetch_token;
     std::string why_prefetch_prompt;
     std::string why_gemv;
+    std::string why_ram_lock;
     bool must_kv_paging       = false; // the user asked for these with =on
     bool must_prefetch_token  = false;
     bool must_prefetch_prompt = false;
@@ -102,6 +104,9 @@ struct common_io_pc {
     int64_t kv_drive       = -1;    // bytes free for a file of KV rows, -1 = not possible
     std::string kv_why;             // why not
     bool    gemv           = false; // a GPU has decode kernels tuned for it
+    int64_t memlock        = -1;    // bytes that may be locked in RAM, -1 = no limit
+    int     vm_move_locked = -1;    // vm.compact_unevictable_allowed, -1 = unknown
+    int     vm_compact_bg  = -1;    // vm.compaction_proactiveness, -1 = unknown
 };
 
 struct common_io_model {
@@ -132,6 +137,7 @@ struct common_io_sizes {
     bool    direct_io  = false; // no second copy of the file in the page cache
     int64_t expert_ram = 0;     // mapped: pinned bytes for the experts, 0 = none
     int64_t prompt_ram = 0;     // bytes for the prompts that the server keeps
+    bool    ram_lock   = false; // the experts in pinned RAM are locked
 };
 
 // what the user gave, 0 or false if it is open
@@ -188,6 +194,7 @@ struct common_io_plan {
     std::string why_prefetch_token;
     std::string why_prefetch_prompt;
     std::string why_lookup_gpu;
+    std::string why_ram_lock;
 };
 
 // the needs with these sizes, false if not possible

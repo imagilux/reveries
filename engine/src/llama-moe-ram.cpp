@@ -12,6 +12,7 @@
 
 #if defined(__linux__)
 #include <linux/aio_abi.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <cerrno>
@@ -25,6 +26,8 @@
 #endif
 
 struct llama_moe_ram::impl {
+    bool   lock   = false; // mlock the places, see llama_moe_ram()
+    size_t locked = 0;
     static constexpr float   half_life   = 128.0f;  // tokens, as in the device cache
     static constexpr double  half_heat   = 8192.0;  // tokens, for the next start
     static constexpr int     n_tries     = 48;      // places that are compared to find a victim
@@ -297,8 +300,22 @@ struct llama_moe_ram::impl {
     }
 };
 
-llama_moe_ram::llama_moe_ram(ggml_backend_dev_t dev, size_t budget, std::string path_heat) : pimpl(new impl()) {
+bool llama_moe_ram_lock(void * base, size_t size) {
+#if defined(__linux__)
+    if (mlock(base, size) == 0) {
+        return true;
+    }
+    LLAMA_LOG_WARN("%s: the experts cannot be locked in RAM: %s\n", __func__, strerror(errno));
+#else
+    GGML_UNUSED_VARS(base, size);
+    LLAMA_LOG_WARN("%s: the experts are locked in RAM only on Linux\n", __func__);
+#endif
+    return false;
+}
+
+llama_moe_ram::llama_moe_ram(ggml_backend_dev_t dev, size_t budget, std::string path_heat, bool lock) : pimpl(new impl()) {
     pimpl->dev       = dev;
+    pimpl->lock      = lock;
     pimpl->budget    = budget;
     pimpl->path_heat = std::move(path_heat);
 }
@@ -378,6 +395,14 @@ bool llama_moe_ram::init() {
             return (uint8_t *) nullptr;
         }
         p.bufs.push_back(std::move(buf));
+#if defined(__linux__)
+        // locked: not swapped or moved while the GPU reads
+        if (p.lock) {
+            const size_t n = ggml_backend_buffer_get_size(p.bufs.back().get());
+            p.lock = llama_moe_ram_lock(ggml_backend_buffer_get_base(p.bufs.back().get()), n);
+            p.locked += p.lock ? n : 0;
+        }
+#endif
         return (uint8_t *) GGML_PAD((uintptr_t) ggml_backend_buffer_get_base(p.bufs.back().get()), p.align);
     };
     const bool   all      = n_experts*p.place_size <= p.budget;
@@ -441,8 +466,15 @@ bool llama_moe_ram::init() {
     const double s = (ggml_time_us() - t0)/1e6;
     LLAMA_LOG_INFO("%s: %zu of %zu experts in RAM, %.2f GiB, read in %.1f s (%.1f GB/s)%s, the others are read from the file when they are needed\n", __func__,
         p.places.size(), n_experts, p.places.size()*p.place_size/1024.0/1024.0/1024.0, s, p.st.bytes/s/1e9, p.experts[order[0]].heat > 0 ? ", the ones used most before" : "");
+    if (p.locked > 0) {
+        LLAMA_LOG_INFO("%s: %.2f GiB locked in RAM\n", __func__, p.locked/1024.0/1024.0/1024.0);
+    }
     p.st = {};
     return true;
+}
+
+size_t llama_moe_ram::locked() const {
+    return pimpl->locked;
 }
 
 size_t llama_moe_ram::size() const {

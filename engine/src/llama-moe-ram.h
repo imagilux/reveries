@@ -12,6 +12,9 @@
 struct llama_file;
 
 // pinned RAM for a part of the experts of a MoE model
+// mlock [base, base + size), false with a warning
+bool llama_moe_ram_lock(void * base, size_t size);
+
 class llama_moe_ram {
 public:
     // an expert tensor to copy to the device
@@ -24,8 +27,8 @@ public:
         int32_t         part; // which of its tensors
     };
 
-    // budget in bytes, path_heat may be empty
-    llama_moe_ram(ggml_backend_dev_t dev, size_t budget, std::string path_heat);
+    // budget in bytes, path_heat may be empty, lock: mlock
+    llama_moe_ram(ggml_backend_dev_t dev, size_t budget, std::string path_heat, bool lock = false);
     ~llama_moe_ram();
 
     // a mapped model file, false without direct I/O
@@ -39,6 +42,9 @@ public:
 
     // the memory that was taken for the experts
     size_t size() const;
+
+    // the part of it that is locked in RAM
+    size_t locked() const;
 
     // the budget for n experts of up to this size
     static size_t size_for(size_t n, size_t size, size_t n_parts);
