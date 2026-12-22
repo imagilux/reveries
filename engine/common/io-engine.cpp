@@ -231,6 +231,12 @@ static const io_option io_options[] = {
         [](common_params_io_engine & io, const std::string & v) { return parse_switch(io.ram_lock, v); },
         [](const common_params_io_engine & io) { return std::string(switch_str(io.ram_lock)); },
     },
+    {
+        "fuse", "auto|on|off",
+        "fuse a product with its bias, and softplus with its multiplication, also in passes of two tokens (the draft head checks two), as llama.cpp does for one; the numbers stay the same. auto: on",
+        [](common_params_io_engine & io, const std::string & v) { return parse_switch(io.fuse, v); },
+        [](const common_params_io_engine & io) { return std::string(switch_str(io.fuse)); },
+    },
 };
 
 common_params_io_engine common_io_engine_parse(const std::string & value) {
@@ -373,6 +379,7 @@ llama_io_engine_params common_io_engine_to_llama(const common_params_io_engine &
     res.expert_heat     = io.expert_heat.empty() ? nullptr : io.expert_heat.c_str();
     res.gemv            = io.gemv != COMMON_IO_OFF;
     res.ram_lock        = io.ram_lock == COMMON_IO_ON;
+    res.fuse            = io.fuse != COMMON_IO_OFF;
     return res;
 }
 
@@ -1525,6 +1532,7 @@ void common_io_engine_plan(common_params & params) {
         IO_WRN("gemv=on is not possible, it is off: %s", io.why_gemv.c_str());
     }
     io.gemv = io.gemv != COMMON_IO_OFF && pc.gemv ? COMMON_IO_ON : COMMON_IO_OFF;
+    io.fuse = io.fuse != COMMON_IO_OFF ? COMMON_IO_ON : COMMON_IO_OFF;
 
     const common_io_plan plan = common_io_engine_decide(wish, pc, facts, [&](const common_io_sizes & s, common_io_need & n) { return meter.measure(s, n); });
 
@@ -1676,6 +1684,7 @@ void common_io_engine_report(const common_params & params, const llama_context *
     if (!io.idle.empty()) {
         IO_INF("reveries has nothing to move: %s", io.idle.c_str());
         IO_INF("  %-16s %s", "gemv", gemv.c_str());
+    IO_INF("  %-16s %s", "fuse", io.fuse == COMMON_IO_OFF ? "off: switched off" : "products with a bias and softplus also fused for two tokens");
         return;
     }
     const llama_io_engine_info info = llama_get_io_engine_info(ctx);
@@ -1736,6 +1745,7 @@ void common_io_engine_report(const common_params & params, const llama_context *
     line("kv-paging",       info.kv_paging, string_format("room for %u tokens, %s of it in RAM%s", llama_n_ctx(ctx), size_str(kv_ram).c_str(), kv_file.c_str()), io.why_kv_paging, info.why_kv_paging, io.must_kv_paging);
     IO_INF("  %-16s %s%s", "lookup", info.lookup_device ? "gpu" : "cpu", io.lookup_both && io.tune && params.warmup ? ", the trial after loading also tries the other" : "");
     IO_INF("  %-16s %s", "gemv", gemv.c_str());
+    IO_INF("  %-16s %s", "fuse", io.fuse == COMMON_IO_OFF ? "off: switched off" : "products with a bias and softplus also fused for two tokens");
     if (io.cache_routing > 0.0f) {
         IO_WRN("  %-16s %g%%: the answers are not those of the model", "cache-routing", 100.0*io.cache_routing);
     }

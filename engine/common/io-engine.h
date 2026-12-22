@@ -29,6 +29,7 @@ struct common_params_io_engine {
     common_io_switch lookup_gpu      = COMMON_IO_AUTO;
     common_io_switch gemv            = COMMON_IO_AUTO;
     common_io_switch ram_lock        = COMMON_IO_AUTO;
+    common_io_switch fuse            = COMMON_IO_AUTO;
 
     uint32_t    kv_pool    = 8192;
     int64_t     kv_ram     = -1; // bytes for the rows of the KV cache, 0 = all, -1 = auto
