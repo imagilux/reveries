@@ -82,6 +82,18 @@ static void test_options() {
         CHECK(io.warnings.empty() && io.expert_ram == bytes, "expert-ram=%s gives %" PRId64 " %s", text, io.expert_ram, join(io.warnings).c_str());
     }
     // a switch without a value is on
+    {
+        // ram-max: auto, off or a size; the plan's limit goes to llama
+        auto io = common_io_engine_parse("reveries");
+        CHECK(io.ram_max == -1 && common_io_engine_to_llama(io).ram_max == 0, "ram-max=auto waits for the plan");
+        io = common_io_engine_parse("reveries,ram-max=40G");
+        CHECK(io.warnings.empty() && io.ram_max == 40*GiB && common_io_engine_str(io) == "reveries,ram-max=40960M", "%s %s", join(io.warnings).c_str(), common_io_engine_str(io).c_str());
+        io = common_io_engine_parse("reveries,ram-max=off");
+        CHECK(io.warnings.empty() && io.ram_max == 0 && common_io_engine_str(io) == "reveries,ram-max=off", "%s", common_io_engine_str(io).c_str());
+        io.ram_cap = 30*GiB;
+        CHECK(common_io_engine_to_llama(io).ram_max == (size_t) (30*GiB), "the plan's limit in the params");
+        CHECK(common_io_engine_help().find("ram-max=auto|off|SIZE") != std::string::npos, "help of ram-max");
+    }
     CHECK(common_io_engine_parse("reveries,kv-paging").kv_paging == COMMON_IO_ON, "kv-paging");
 
     CHECK(common_io_engine_parse("reveries").cache_routing == 0.0f && common_io_engine_to_llama(common_io_engine_parse("reveries")).cache_routing == 0.0f, "cache-routing is off");
@@ -96,7 +108,8 @@ static void test_options() {
     // mistakes give a warning, the default stays
     for (const char * bad : { "kv-paging=maybe", "kv-paging=2", "kv-paging=", "kv-pool=-1", "kv-pool=many", "kv-pool=99999", "kv-pool=", "expert-ram=0", "expert-ram=lots", "expert-ram=-5G", "expert-ram=32X", "expert-ram=", "expert-ram=nan",
             "expert-heat=", "lookup=tpu", "prefetch-token=ja", "kv-pageing=on", "expert-ram", "expert-heat", "=on", "=",
-            "gemv=fast", "gemv=", "gemm=fast", "gemm=", "cpu-share=half", "cpu-share=", "ram-lock=sometimes", "ram-lock=", "fuse=more", "fuse=", "cache-routing", "cache-routing=", "cache-routing=-5%", "cache-routing=150%", "cache-routing=lots", "cache-routing=10x", "cache-routing=on" }) {
+            "gemv=fast", "gemv=", "gemm=fast", "gemm=", "cpu-share=half", "cpu-share=", "ram-lock=sometimes", "ram-lock=", "fuse=more", "fuse=", "cache-routing", "cache-routing=", "cache-routing=-5%", "cache-routing=150%", "cache-routing=lots", "cache-routing=10x", "cache-routing=on",
+            "ram-max=lots", "ram-max=0", "ram-max=-1G", "ram-max=", "ram-max" }) {
         const auto io = common_io_engine_parse(std::string("reveries,") + bad);
         std::string name = bad;
         name = name.substr(0, name.find('='));
@@ -221,13 +234,23 @@ static void check_plan(const common_io_wish & wish, const common_io_pc & pc, fak
         for (size_t i = 0; i < pc.gpus.size(); i++) {
             CHECK(need.gpus[i].total() <= pc.gpus[i] - 600*MiB, "GPU %zu: %" PRId64 " of %" PRId64 " MiB, %s", i, need.gpus[i].total()/MiB, pc.gpus[i]/MiB, info.c_str());
         }
-        if (pc.ram > 0) {
+        if (pc.ram > 0 && wish.io.ram_max <= 0) {
             // what cannot be given back
             const int64_t pinned = s.expert_ram > 0 ? std::min(s.expert_ram, need.experts*51/50) : s.mapped ? 0 : need.experts;
             CHECK(pc.pinned_max == 0 || pinned == 0 || pinned + need.ram_context + need.ram_compute <= pc.pinned_max + need.experts/50, "pinned: %" PRId64 " of %" PRId64 " MiB, %s", pinned/MiB, pc.pinned_max/MiB, info.c_str());
             CHECK(pinned + need.ram_context + need.ram_compute + (s.prompt_ram > 512*MiB ? s.prompt_ram : 0) <= pc.ram || (pinned == 0 && pc.ram < 4*GiB), "RAM: %" PRId64 " of %" PRId64 " MiB, %s",
                 (pinned + need.ram_context + need.ram_compute + s.prompt_ram)/MiB, pc.ram/MiB, info.c_str());
         }
+    }
+    // ram-max: also with --fit off
+    if (wish.io.ram_max > 0 || (wish.io.ram_max < 0 && pc.ram > 0)) {
+        const int64_t prompts = wish.prompt_ram_given ? wish.prompt_ram : std::min<int64_t>(wish.prompt_ram, 512*MiB);
+        const int64_t cap     = wish.io.ram_max > 0 ? wish.io.ram_max : pc.ram - 4*GiB - need.ram_weights - need.ram_compute - prompts;
+        const int64_t pinned  = s.expert_ram > 0 ? s.expert_ram : s.mapped ? 0 : need.experts;
+        CHECK(pinned + need.ram_context <= std::max<int64_t>(cap, 0), "RAM limit: %" PRId64 " + %" PRId64 " of %" PRId64 " MiB, %s", pinned/MiB, need.ram_context/MiB, cap/MiB, info.c_str());
+        CHECK(plan.ram_cap == std::max<int64_t>(cap, 1), "the limit is %" PRId64 " of %" PRId64 " MiB, %s", plan.ram_cap/MiB, cap/MiB, info.c_str());
+    } else {
+        CHECK(plan.ram_cap == 0, "no limit, %s", info.c_str());
     }
     CHECK(s.cache >= std::min(wish.cache > 0 ? wish.cache : GiB, 200*MiB) && s.n_ctx > 0 && s.n_ubatch > 0, "%s", info.c_str());
     CHECK(s.expert_ram == 0 || s.mapped, "%s", info.c_str());
@@ -282,7 +305,7 @@ static void check_plan(const common_io_wish & wish, const common_io_pc & pc, fak
     CHECK(wish.io.kv_ram != 0 || s.kv_share == 0.0, "%s", info.c_str());
     // nothing given: no warning, except what makes it slower
     if (s.draft && wish.n_ctx == 0 && wish.n_ubatch == 0 && wish.cache == 0 && !wish.load_mode && !wish.prompt_ram_given && wish.io.kv_paging != COMMON_IO_ON && wish.io.prefetch_token != COMMON_IO_ON &&
-            wish.io.prefetch_prompt != COMMON_IO_ON && wish.io.lookup_gpu != COMMON_IO_ON && wish.io.expert_ram < 0 && wish.io.kv_ram < 0) {
+            wish.io.prefetch_prompt != COMMON_IO_ON && wish.io.lookup_gpu != COMMON_IO_ON && wish.io.expert_ram < 0 && wish.io.kv_ram < 0 && wish.io.ram_max < 0) {
         CHECK(plan.warnings.empty() || (s.one_tensor && plan.warnings.size() == 1 && mentions(plan.warnings, "a layer of experts does not fit")), "%s", info.c_str());
     }
 }
@@ -537,8 +560,96 @@ static void test_kv_file() {
     }
 }
 
+// ram-max: given sizes stay below it, unless ram-max allows
+static void test_ram_max() {
+    const fake_model & nano = models[0];
+    common_io_pc pc;
+    pc.gpus     = { 16092*MiB };
+    pc.ram      = 58*GiB;
+    pc.kv_drive = 100*GiB;
+    common_io_wish open;
+    open.prompt_ram  = 8*GiB;
+    open.io.reveries = true;
+    const int64_t reserve = 4*GiB + 150*MiB + 512*MiB; // the system, compute, prompts
+    {
+        // the daily setup: all the experts, below the limit
+        fake f { nano, pc };
+        check_plan(open, pc, f, "nano, 58 GiB, auto");
+        const auto plan = decide(open, pc, f);
+        CHECK(!plan.sizes.mapped && plan.ram_cap == 58*GiB - reserve && plan.warnings.empty(), "limit %" PRId64 " MiB, %s", plan.ram_cap/MiB, join(plan.warnings).c_str());
+    }
+    {
+        // 40 GiB, expert-ram=all, --fit off: lowered
+        common_io_pc small = pc;
+        small.ram = 40*GiB;
+        common_io_wish w = open;
+        w.n_ctx         = 262144;
+        w.load_mode     = true;
+        w.no_lowering   = true;
+        w.io.expert_ram = 0;
+        fake f { nano, small };
+        check_plan(w, small, f, "nano, 40 GiB, expert-ram=all, --fit off");
+        const auto low = decide(w, small, f);
+        const int64_t kv = (int64_t) (nano.kv_ram*262144);
+        CHECK(low.sizes.mapped && low.sizes.expert_ram > 0 && low.sizes.expert_ram + kv <= 40*GiB - reserve && mentions(low.warnings, "expert-ram=all does not fit") && mentions(low.warnings, "ram-max"),
+            "expert RAM %" PRId64 " MiB, %s", low.sizes.expert_ram/MiB, join(low.warnings).c_str());
+        w.io.ram_max = 0;
+        fake g { nano, small };
+        check_plan(w, small, g, "nano, 40 GiB, expert-ram=all, --fit off, ram-max=off");
+        const auto off = decide(w, small, g);
+        CHECK(!off.sizes.mapped && off.ram_cap == 0 && mentions(off.warnings, "the system can swap"), "%s", join(off.warnings).c_str());
+        w.io.ram_max = 60*GiB;
+        fake h { nano, small };
+        check_plan(w, small, h, "nano, 40 GiB, expert-ram=all, --fit off, ram-max=60G");
+        const auto high = decide(w, small, h);
+        CHECK(!high.sizes.mapped && high.ram_cap == 60*GiB && mentions(high.warnings, "ram-max=60.0 GiB"), "%s", join(high.warnings).c_str());
+    }
+    {
+        // a smaller limit on a large PC: part of the experts in RAM
+        common_io_wish w = open;
+        w.io.ram_max = 20*GiB;
+        fake f { nano, pc };
+        check_plan(w, pc, f, "nano, 58 GiB, ram-max=20G");
+        const auto plan = decide(w, pc, f);
+        common_io_need need;
+        f.measure(plan.sizes, need);
+        CHECK(plan.sizes.mapped && plan.sizes.expert_ram > 0 && plan.sizes.expert_ram + need.ram_context <= 20*GiB && plan.ram_cap == 20*GiB && plan.warnings.empty(),
+            "expert RAM %" PRId64 ", KV %" PRId64 " MiB, %s", plan.sizes.expert_ram/MiB, need.ram_context/MiB, join(plan.warnings).c_str());
+    }
+    {
+        // kv-ram above the limit: lowered, the rest in a file
+        common_io_wish w = open;
+        w.n_ctx      = 262144;
+        w.io.kv_ram  = 16*GiB;
+        w.io.ram_max = GiB;
+        fake f { nano, pc };
+        check_plan(w, pc, f, "nano, kv-ram=16G, ram-max=1G");
+        const auto plan = decide(w, pc, f);
+        CHECK(plan.sizes.kv_share > 0.0 && plan.sizes.kv_share < 0.5 && plan.sizes.n_ctx == 262144 && mentions(plan.warnings, "kv-ram=16.0 GiB crosses the RAM limit"),
+            "share %.3f, ctx %u, %s", plan.sizes.kv_share, plan.sizes.n_ctx, join(plan.warnings).c_str());
+    }
+    {
+        // a given context, no drive: smaller, also --fit off
+        common_io_pc no = pc;
+        no.ram      = 10*GiB;
+        no.kv_drive = -1;
+        no.kv_why   = "it needs one GPU";
+        for (const bool fit_off : { false, true }) {
+            common_io_wish w = open;
+            w.n_ctx       = 1048576;
+            w.no_lowering = fit_off;
+            fake f { nano, no };
+            check_plan(w, no, f, fit_off ? "nano, 10 GiB, 1M tokens, --fit off" : "nano, 10 GiB, 1M tokens");
+            const auto plan = decide(w, no, f);
+            CHECK(plan.sizes.n_ctx == 524288 && mentions(plan.warnings, "--ctx-size 1048576") && mentions(plan.warnings, "ram-max"), "ctx %u, %s", plan.sizes.n_ctx, join(plan.warnings).c_str());
+        }
+    }
+}
+
 static void test_random(size_t n) {
     std::mt19937 rng(1234);
+    std::mt19937 rng_cap(99);
+    const int64_t caps[] = { 0, 2*GiB, 8*GiB, 24*GiB, 50*GiB, 300*GiB };
     auto pick = [&](const auto & values) { return values[rng() % (sizeof(values)/sizeof(values[0]))]; };
     const int64_t  gpus[]    = { 0, 2, 4, 6, 8, 11, 12, 16, 20, 24, 32, 48, 96 };
     const int64_t  rams[]    = { 0, 2, 7, 14, 30, 45, 52, 60, 90, 124, 250, 500 };
@@ -583,6 +694,7 @@ static void test_random(size_t n) {
         w.io.lookup_gpu      = pick(switches);
         w.io.expert_ram      = pick(experts);
         w.io.kv_ram          = rng() % 4 != 0 ? -1 : pick(experts);
+        w.io.ram_max         = rng_cap() % 3 != 0 ? -1 : caps[rng_cap() % 6];
 
         fake_model m = pick(models);
         fake f { m, pc };
@@ -606,6 +718,7 @@ int main() {
     test_known();
     test_pseudo_moe();
     test_kv_file();
+    test_ram_max();
     test_random(200000);
     if (n_failed > 0) {
         printf("%d checks failed\n", n_failed);

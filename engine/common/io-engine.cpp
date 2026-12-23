@@ -165,6 +165,22 @@ static const io_option io_options[] = {
         },
     },
     {
+        "ram-max", "auto|off|SIZE",
+        "most RAM that the experts and the KV cache take together, e.g. 40G. sizes that are given (expert-ram, kv-ram, --fit off) stay below it, only a larger ram-max or off lets them cross. auto: the RAM that is free when the model loads, less 4 GiB for the system and what the rest of llama.cpp keeps there",
+        [](common_params_io_engine & io, const std::string & v) {
+            const std::string l = lower(v);
+            const int64_t size = l == "auto" ? -1 : l == "off" ? 0 : parse_size(v);
+            if (size <= 0 && l != "auto" && l != "off") {
+                return false;
+            }
+            io.ram_max = size;
+            return true;
+        },
+        [](const common_params_io_engine & io) {
+            return io.ram_max < 0 ? std::string("auto") : io.ram_max == 0 ? std::string("off") : std::to_string(io.ram_max/MiB) + "M";
+        },
+    },
+    {
         "expert-heat", "FILE",
         "remembers the most used experts for the next start, if expert-ram does not hold all of them",
         [](common_params_io_engine & io, const std::string & v) { io.expert_heat = v; return !v.empty(); },
@@ -389,6 +405,7 @@ llama_io_engine_params common_io_engine_to_llama(const common_params_io_engine &
     res.kv_ram          = (float) io.kv_share;
     res.kv_dir          = io.kv_dir.empty() ? nullptr : io.kv_dir.c_str();
     res.expert_ram      = (size_t) std::max<int64_t>(io.expert_ram, 0);
+    res.ram_max         = (size_t) std::max<int64_t>(io.ram_cap, 0);
     res.expert_heat     = io.expert_heat.empty() ? nullptr : io.expert_heat.c_str();
     res.gemv            = io.gemv != COMMON_IO_OFF;
     res.gemm            = io.gemm != COMMON_IO_OFF;
@@ -415,6 +432,7 @@ struct io_planner {
 
     common_io_need need = {};           // of the last sizes that were tried
     int64_t        cache_min = 256*MiB; // a cache smaller than this is not worth a larger batch
+    int64_t        ram_cap_used = 0;    // the RAM limit that the experts were placed with
 
     // what a layer had left where it did not fit (slack)
     std::map<std::pair<uint32_t, bool>, int64_t> layer_room = {};
@@ -605,7 +623,7 @@ struct io_planner {
             gpu_max += (double) f/8;
         }
         const double ram_left = (double) (pc.ram - ram_reserve - lo.experts - ram_rest(lo));
-        const double ram_max  = pc.ram == 0 ? 1e18 : std::max(ram_left/2, (double) pc.ram/32);
+        const double ram_max  = std::min(pc.ram == 0 ? 1e18 : std::max(ram_left/2, (double) pc.ram/32), capped() ? (double) ram_cap(lo) : 1e18);
 
         uint32_t n = model.n_ctx_train;
         while (n/2 >= n_lo && (per_gpu*n > gpu_max || per_ram*n > ram_max)) {
@@ -617,6 +635,25 @@ struct io_planner {
     // what needs RAM beside the experts and the prompts
     static int64_t ram_rest(const common_io_need & n) {
         return n.ram_weights + n.ram_context + n.ram_compute;
+    }
+
+    // ram-max: the experts and the KV cache in RAM together
+    bool capped() const {
+        return wish.io.ram_max > 0 || (wish.io.ram_max < 0 && pc.ram > 0);
+    }
+    int64_t prompts_ram() const {
+        return wish.prompt_ram_given ? wish.prompt_ram : std::min(wish.prompt_ram, prompt_ram_min);
+    }
+    // what is free for them: less a reserve and the rest
+    int64_t ram_free(const common_io_need & n) const {
+        return pc.ram - ram_reserve - n.ram_weights - n.ram_compute - prompts_ram();
+    }
+    int64_t ram_cap(const common_io_need & n) const {
+        return !capped() ? INT64_MAX/4 : wish.io.ram_max > 0 ? wish.io.ram_max : ram_free(n);
+    }
+    std::string cap_why(int64_t left, const char * what) const {
+        const std::string by = wish.io.ram_max > 0 ? "ram-max=" + size_str(wish.io.ram_max) : std::string("the RAM limit");
+        return by + " leaves " + size_str(std::max<int64_t>(left, 0)) + " for " + what + (wish.io.ram_max > 0 ? "" : " (a larger ram-max or ram-max=off lets them cross)");
     }
 
     // the batch size, the copies ahead and the cache
@@ -788,6 +825,11 @@ struct io_planner {
         auto & s = plan.sizes;
         const std::string dir = wish.io.kv_dir.empty() ? "/var/tmp" : wish.io.kv_dir;
         const double all = (double) need.ram_context; // all the rows in RAM, and a little more
+        if (asked > 0 && capped() && asked > ram_cap(need)) {
+            const int64_t cap = std::max<int64_t>(ram_cap(need), 1);
+            warn("kv-ram=" + size_str(asked) + " crosses the RAM limit, " + size_str(cap) + " is used: " + cap_why(cap, "the KV cache and the experts"));
+            asked = cap;
+        }
         if (asked > 0 && (double) asked >= all) {
             return;
         }
@@ -805,7 +847,7 @@ struct io_planner {
             }
             return;
         }
-        const double share = asked > 0 ? (double) asked/all : 1.0 - (double) (ram_rest(need) + ram_reserve/2 - pc.ram)/all;
+        const double share = asked > 0 ? (double) asked/all : capped() ? (double) ram_cap(need)/all : 1.0 - (double) (ram_rest(need) + ram_reserve/2 - pc.ram)/all;
         if (share >= 1.0) {
             return;
         }
@@ -816,8 +858,8 @@ struct io_planner {
             return;
         }
         // without kv-ram only if all fits: map, staging take some
-        const auto over = [&]() { return ram_rest(n) + ram_reserve/2 - pc.ram; };
-        if (asked == 0 && over() > 0 && t.kv_share > 0.01) {
+        const auto over = [&]() { return capped() ? n.ram_context - ram_cap(n) : ram_rest(n) + ram_reserve/2 - pc.ram; };
+        if ((asked == 0 || capped()) && over() > 0 && t.kv_share > 0.01) {
             t.kv_share = std::max(t.kv_share - 1.5*(double) over()/all, 0.01);
             if (!look(t, n)) {
                 return;
@@ -840,7 +882,8 @@ struct io_planner {
         const int64_t rest    = ram_rest(need);
         const int64_t prompts = wish.prompt_ram_given ? wish.prompt_ram : std::min(wish.prompt_ram, prompt_ram_min);
         const bool    known   = pc.ram > 0;
-        const int64_t free    = known ? pc.ram - rest - prompts - ram_reserve : INT64_MAX/2; // for the experts
+        const int64_t free    = capped() ? ram_cap(need) - need.ram_context : known ? pc.ram - rest - prompts - ram_reserve : INT64_MAX/2; // for the experts
+        ram_cap_used = ram_cap(need);
 
         const int64_t most  = pc.pinned_max > 0 ? pc.pinned_max - need.ram_context - need.ram_compute : INT64_MAX/2; // that can be pinned
         LOG_DBG("io-engine: plan: RAM %" PRId64 " MiB available, weights %" PRId64 ", context %" PRId64 ", compute %" PRId64 ", prompts %" PRId64 ", reserve %" PRId64 ", experts %" PRId64 ", free for them %" PRId64 "\n",
@@ -851,17 +894,23 @@ struct io_planner {
         const bool    loaded = wish.load_mode && !wish.mapped; // the user wants the whole file loaded
 
         // all pinned, a part of them, or the page cache
-        const bool all = !part && ((experts <= std::min(free, most) && (pc.pinned || loaded || asked >= 0)) || (wish.no_lowering && (asked >= 0 || loaded)));
+        const bool all = !part && ((experts <= std::min(free, most) && (pc.pinned || loaded || asked >= 0)) || (wish.no_lowering && (asked >= 0 || loaded) && (!capped() || experts <= free)));
         int64_t limit = all ? experts + experts/8 + 64*MiB : 0; // the places are a bit larger than the experts
+        if (all && capped()) {
+            limit = std::min(limit, free);
+        }
         std::string why_not;
         // pages of mapped files stay in RAM: token table, draft
         const int64_t mapped = known && model.file_bytes > experts ? model.file_bytes - experts : 0;
         if (!all && (part || pc.pinned || asked >= 0)) {
-            limit = std::min(free - mapped, most);
+            const int64_t room = free - (wish.io.ram_max > 0 ? 0 : mapped); // ram-max=SIZE: for the experts and the KV cache only
+            limit = std::min(room, most);
             if (part) {
-                limit = wish.no_lowering ? asked : std::min(std::max(asked, need.expert_ram_min), asked <= free + ram_reserve/2 ? most : limit);
+                limit = capped() ? std::min({ std::max(asked, need.expert_ram_min), room, most }) :
+                        wish.no_lowering ? asked : std::min(std::max(asked, need.expert_ram_min), asked <= free + ram_reserve/2 ? most : limit);
             }
-            const std::string have = experts > most && most < free ? "the GPU driver can pin " + size_str(pc.pinned_max) + " of RAM" : size_str(pc.ram) + " of RAM are available";
+            const std::string have = experts > most && most < free ? "the GPU driver can pin " + size_str(pc.pinned_max) + " of RAM" :
+                                     capped() ? cap_why(room, "the experts") : size_str(pc.ram) + " of RAM are available";
             if (limit < need.expert_ram_min) {
                 limit   = 0;
                 why_not = "there is too little RAM, " + have;
@@ -885,9 +934,15 @@ struct io_planner {
         s.mapped = !all || wish.mapped;
         if (s.mapped && loaded) {
             warn("--load-mode mmap is used: " + std::string(part ? "only then experts can stay on the drive" :
-                experts > most ? "the GPU driver can pin only " + size_str(pc.pinned_max) + " of RAM" : "not all the experts fit in the RAM"));
+                experts > most ? "the GPU driver can pin only " + size_str(pc.pinned_max) + " of RAM" :
+                wish.io.ram_max > 0 ? cap_why(free, "the experts") : "not all the experts fit in the RAM"));
         }
         s.expert_ram = s.mapped ? limit : 0;
+        // only a limit that is given lets them cross what is free
+        if (const int64_t taken = (s.mapped ? s.expert_ram : experts) + need.ram_context; known && wish.io.ram_max >= 0 && taken > ram_free(need)) {
+            warn("the experts and the KV cache take " + size_str(taken) + " of RAM, more than the " + size_str(std::max<int64_t>(ram_free(need), 0)) +
+                " that are free (ram-max=" + (wish.io.ram_max > 0 ? size_str(wish.io.ram_max) : std::string("off")) + "): the system can swap or stop programs");
+        }
         s.direct_io = known && 2*experts + rest + prompts + ram_reserve > pc.ram;
 
         // lock the experts in pinned RAM: no swap, no moves
@@ -970,7 +1025,11 @@ struct io_planner {
         if (!look(s, need)) {
             return idle("the memory that the model needs could not be measured", false, true);
         }
+        // the KV cache crosses the RAM limit, also with --fit off
         auto ram_full = [&]() {
+            if (capped()) {
+                return need.ram_context > ram_cap(need);
+            }
             return pc.ram > 0 && !wish.no_lowering && ram_rest(need) + ram_reserve/2 > pc.ram;
         };
         // kv-ram: the other rows of the KV cache in a file
@@ -997,7 +1056,17 @@ struct io_planner {
             }
             while (ram_full() && s.n_ctx/2 >= std::min(model.n_ctx_min, model.n_ctx_train)) {
                 s.n_ctx /= 2;
-                why_ctx = size_str(pc.ram) + " of RAM are available";
+                why_ctx = capped() ? cap_why(ram_cap(need), "the KV cache") : size_str(pc.ram) + " of RAM are available";
+                look(s, need);
+            }
+            // not even the smallest: the KV cache on the GPU
+            if (s.kv_paging && capped() && ram_full()) {
+                s.kv_paging = false;
+                s.kv_share  = 0.0;
+                plan.why_kv_paging = "the KV cache does not fit in RAM: " + cap_why(ram_cap(need), "it");
+                if (wish.io.kv_paging == COMMON_IO_ON) {
+                    warn("kv-paging=on is not possible: " + plan.why_kv_paging);
+                }
                 look(s, need);
             }
         }
@@ -1015,8 +1084,10 @@ struct io_planner {
                 break;
             }
         }
+        // without the draft model: larger, but not above the RAM limit
+        const uint32_t n_ctx_free = capped() ? n_ctx_ram : n_ctx_first;
         if (wish.draft && !wish.no_lowering) {
-            for (uint32_t n = n_ctx_first; ; n /= 2) {
+            for (uint32_t n = n_ctx_free; ; n /= 2) {
                 steps.push_back({ false, n });
                 if (n/2 < n_ctx_min) {
                     break;
@@ -1076,14 +1147,14 @@ struct io_planner {
             }
         }
         const bool dropped = ok && s.draft != draft;
-        if (ok && s.n_ctx < (s.draft == draft ? n_ctx_ram : n_ctx_first)) {
+        if (ok && s.n_ctx < (s.draft == draft ? n_ctx_ram : n_ctx_free)) {
             why_ctx = gpu_free_str();
         }
         if (dropped) {
             warn("the draft model does not fit, it is not used: writing is slower. " + gpu_free_str());
         }
         if (!ok && wish.no_lowering && (wish.n_ctx > 0 || wish.n_ubatch > 0 || wish.cache > 0)) {
-            s.n_ctx           = n_ctx_first;
+            s.n_ctx           = capped() ? n_ctx_ram : n_ctx_first; // the RAM limit stays
             s.n_ubatch        = wish.n_ubatch > 0 ? wish.n_ubatch : 512;
             s.cache           = wish.cache    > 0 ? wish.cache    : cache_min;
             s.prefetch_prompt = false;
@@ -1118,7 +1189,8 @@ struct io_planner {
         if (wish.cache > 0 && s.cache != wish.cache) {
             warn(string_format("--moe-cache-mib %" PRId64 " does not fit, %" PRId64 " is used: %s", wish.cache/MiB, s.cache/MiB, gpu_free_str().c_str()));
         }
-        plan.need = need;
+        plan.need    = need;
+        plan.ram_cap = capped() ? std::max<int64_t>(ram_cap_used, 1) : 0;
         return plan;
     }
 };
@@ -1645,6 +1717,7 @@ void common_io_engine_plan(common_params & params) {
     io.must_prefetch_token  = io.prefetch_token  == COMMON_IO_ON;
     io.must_prefetch_prompt = io.prefetch_prompt == COMMON_IO_ON;
     io.idle                 = plan.idle;
+    io.ram_cap              = plan.idle.empty() ? plan.ram_cap : 0;
     io.why_kv_paging        = plan.why_kv_paging;
     io.why_prefetch_token   = plan.why_prefetch_token;
     io.why_prefetch_prompt  = plan.why_prefetch_prompt;
@@ -1724,6 +1797,7 @@ bool common_io_engine_retry_context(common_params & params, llama_context_params
                 const int64_t expert_ram = io.expert_ram;
                 io_apply(params, plan.sizes, st.wish);
                 io.expert_ram          = expert_ram;
+                io.ram_cap             = plan.ram_cap;
                 io.why_prefetch_prompt = plan.why_prefetch_prompt;
                 if (params.load_mode == LLAMA_LOAD_MODE_MMAP && expert_ram == 0) {
                     io.prefetch_prompt = COMMON_IO_OFF;
@@ -1829,6 +1903,13 @@ void common_io_engine_report(const common_params & params, const llama_context *
         IO_INF("  %-16s %s of experts locked in RAM", "ram-lock", size_str((int64_t) info.ram_locked).c_str());
     } else {
         IO_WRN("  %-16s the system did not lock the experts in RAM, see the warning above", "ram-lock");
+    }
+    if (io.ram_cap > 0) {
+        const int64_t experts = info.expert_ram > 0 ? (int64_t) info.expert_ram : params.load_mode == LLAMA_LOAD_MODE_MMAP ? 0 : (int64_t) info.expert_bytes;
+        IO_INF("  %-16s %s of %s: the experts and the KV cache in RAM%s", "ram-max", size_str(experts + kv_ram).c_str(), size_str(io.ram_cap).c_str(),
+            io.ram_max > 0 ? ", given by hand" : "");
+    } else {
+        IO_INF("  %-16s off: %s", "ram-max", io.ram_max == 0 ? "switched off, sizes that are given can take more than the free RAM" : "the RAM of the PC is not known");
     }
     std::string early;
     if (info.n_layer_known > 0) {

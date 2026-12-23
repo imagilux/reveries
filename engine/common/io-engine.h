@@ -37,6 +37,7 @@ struct common_params_io_engine {
     int64_t     kv_ram     = -1; // bytes for the rows of the KV cache, 0 = all, -1 = auto
     std::string kv_dir;          // folder of the file with the other rows, empty = /var/tmp
     int64_t     expert_ram = -1; // bytes, 0 = all the experts, -1 = auto
+    int64_t     ram_max    = -1; // experts + KV cache in RAM, 0 = off, -1 = auto
     float       cache_routing = 0.0f; // 0.1 = 10%, 0 = off
     bool        tune = true;          // try the choices that can be switched, keep the fastest
     std::string expert_heat;
@@ -51,6 +52,7 @@ struct common_params_io_engine {
     bool one_tensor = false; // prefetch_prompt: one expert tensor at a time
     bool lowering = true; // sizes that are too large may be lowered
     bool lookup_both = false; // the GPU and the CPU can look up, the trial chooses
+    int64_t ram_cap = 0;      // the limit for the experts and the KV cache in RAM, 0 = none
     std::string idle;     // why there is nothing to move
     std::string why_kv_paging; // why these are off
     std::string why_prefetch_token;
@@ -196,6 +198,7 @@ struct common_io_plan {
     std::string idle; // why there is nothing to move, empty otherwise
     bool reset = false; // llama.cpp has to choose the sizes and the placement
     common_io_sizes sizes;
+    int64_t ram_cap = 0; // experts + KV cache in RAM, 0 = no limit
     std::vector<std::string> warnings; // something that the user gave is not used, or not as given
 
     // why a part does not run, empty if it does

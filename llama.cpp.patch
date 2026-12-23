@@ -1726,7 +1726,7 @@ index da36b4b..7783c26 100644
  typedef uint8_t uint8x4_t __attribute__((ext_vector_type(4)));
  static __device__ __forceinline__ int __vsubss4(const int a, const int b) {
 diff --git a/include/llama.h b/include/llama.h
-index 2fed582..f336f2f 100644
+index 2fed582..854dd4c 100644
 --- a/include/llama.h
 +++ b/include/llama.h
 @@ -359,6 +359,9 @@ extern "C" {
@@ -1739,7 +1739,7 @@ index 2fed582..f336f2f 100644
          // Keep the booleans together to avoid misalignment during copy-by-value.
          bool vocab_only;      // only load the vocabulary, no weights
          bool check_tensors;   // validate model tensor data
-@@ -373,6 +376,32 @@ extern "C" {
+@@ -373,6 +376,33 @@ extern "C" {
          struct llama_sampler * sampler;
      };
  
@@ -1767,12 +1767,13 @@ index 2fed582..f336f2f 100644
 +        bool         gemm;                // prompt kernels tuned for the GPU, if it has them
 +        bool         ram_lock;            // lock the experts in RAM: not swapped or moved
 +        bool         fuse;                // fusions also for passes of two tokens
++        size_t       ram_max;             // experts + KV cache in RAM, 0 = no limit
 +    };
 +
      // NOTE: changing the default values of parameters marked as [EXPERIMENTAL] may cause crashes or incorrect results in certain configurations
      //       https://github.com/ggml-org/llama.cpp/pull/7544
      struct llama_context_params {
-@@ -410,6 +439,8 @@ extern "C" {
+@@ -410,6 +440,8 @@ extern "C" {
          size_t moe_cache_size;      // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
          float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
  
@@ -1781,7 +1782,7 @@ index 2fed582..f336f2f 100644
          // Abort callback
          // if it returns true, execution of llama_decode() will be aborted
          // currently works only with CPU execution
-@@ -509,6 +540,8 @@ extern "C" {
+@@ -509,6 +541,8 @@ extern "C" {
      // TODO: update API to start accepting pointers to params structs (https://github.com/ggml-org/llama.cpp/discussions/9172)
      LLAMA_API struct llama_model_params          llama_model_default_params(void);
      LLAMA_API struct llama_context_params        llama_context_default_params(void);
@@ -1846,7 +1847,7 @@ index a6b6bff..21a50e1 100644
  bool llm_arch_supports_mixed_batch(const llm_arch & arch);
  bool llm_arch_mmid_down_bf16(const llm_arch & arch);
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index ec6e84e..d337562 100644
+index ec6e84e..ec7e1c1 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -1,4 +1,5 @@
@@ -1863,7 +1864,31 @@ index ec6e84e..d337562 100644
  #include "llama-mmap.h"
  #include "llama-model.h"
  #include "llama-moe-cache.h"
-@@ -191,8 +193,13 @@ llama_context::llama_context(
+@@ -112,6 +114,23 @@ static void llama_verify_hadamard_graph(
+     }
+ }
+ 
++// ram-max: the experts in RAM, not those in a mapped file
++static size_t llama_experts_in_ram(const llama_model & model) {
++    const auto maps = model.get_mappings();
++    size_t res = 0;
++    for (const auto & [name, t] : model.tensors_by_name) {
++        if (name.find("_exps") == std::string::npos || t->buffer == nullptr || !ggml_backend_buffer_is_host(t->buffer)) {
++            continue;
++        }
++        const uint8_t * p = (const uint8_t *) t->data;
++        const bool mapped = std::any_of(maps.begin(), maps.end(), [p](const llama_model::mapping & m) {
++            return p >= (const uint8_t *) m.addr && p < (const uint8_t *) m.addr + m.size;
++        });
++        res += mapped ? 0 : ggml_nbytes(t);
++    }
++    return res;
++}
++
+ static llm_graph_type ctx_type_to_graph_type(llama_context_type ctx_type) {
+     switch (ctx_type) {
+         case LLAMA_CONTEXT_TYPE_DEFAULT: return LLM_GRAPH_TYPE_DEFAULT;
+@@ -191,8 +210,13 @@ llama_context::llama_context(
          throw std::runtime_error("n_seq_max must be <= " + std::to_string(LLAMA_MAX_SEQ));
      }
  
@@ -1878,7 +1903,7 @@ index ec6e84e..d337562 100644
          LLAMA_LOG_DEBUG("%s: n_rs_seq=%u requested but model does not support recurrent partial rollback; clamping to 0\n",
                          __func__, cparams.n_rs_seq);
          cparams.n_rs_seq = 0;
-@@ -201,7 +208,7 @@ llama_context::llama_context(
+@@ -201,7 +225,7 @@ llama_context::llama_context(
      // delta-net rollback keeps one state and the inputs of the last ubatch; the gdn op replays the kept tokens before the new ones
      cparams.rs_replay = cparams.n_rs_seq > 0 && (
              model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP ||
@@ -1887,7 +1912,7 @@ index ec6e84e..d337562 100644
              // KDA
              model.arch == LLM_ARCH_KIMI_K3 || model.arch == LLM_ARCH_KIMI_K31 || model.arch == LLM_ARCH_GLM5_NEXT ||
              model.arch == LLM_ARCH_BAILINGMOE3 || model.arch == LLM_ARCH_RAON1_MINI);
-@@ -496,8 +503,12 @@ llama_context::llama_context(
+@@ -496,8 +520,12 @@ llama_context::llama_context(
  
      if (!hparams.vocab_only) {
          // GPU backends
@@ -1901,7 +1926,7 @@ index ec6e84e..d337562 100644
              if (backend == nullptr) {
                  throw std::runtime_error(format("failed to initialize %s backend", ggml_backend_dev_name(dev.dev)));
              }
-@@ -512,7 +523,7 @@ llama_context::llama_context(
+@@ -512,7 +540,7 @@ llama_context::llama_context(
                  if (found) {
                      continue;
                  }
@@ -1910,7 +1935,7 @@ index ec6e84e..d337562 100644
                  if (backend == nullptr) {
                      throw std::runtime_error(format("failed to initialize %s backend", ggml_backend_dev_name(dev_other.dev)));
                  }
-@@ -577,6 +588,10 @@ llama_context::llama_context(
+@@ -577,6 +605,27 @@ llama_context::llama_context(
          };
  
          memory.reset(model.create_memory(params_mem, cparams));
@@ -1918,10 +1943,27 @@ index ec6e84e..d337562 100644
 +        if (const std::string why = io_engine_info().why_kv_paging; !why.empty()) {
 +            LLAMA_LOG_WARN("%s: KV paging is off: %s\n", __func__, why.c_str());
 +        }
++    }
++
++    // ram-max: the experts and the KV cache in RAM stay below it
++    llama_io_engine_params io_moe = cparams.io;
++    if (cparams.io.reveries && cparams.io.ram_max > 0 && !model.no_alloc()) {
++        size_t kv = 0;
++        if (memory) {
++            for (const auto & [buft, size] : memory->memory_breakdown()) {
++                kv += ggml_backend_buft_is_host(buft) ? size : 0;
++            }
++        }
++        const size_t experts = llama_experts_in_ram(model);
++        if (experts + kv > cparams.io.ram_max) {
++            throw std::runtime_error(format("the experts (%.2f GiB) and the KV cache (%.2f GiB) in RAM are more than the RAM limit of %.2f GiB (ram-max)",
++                experts/1073741824.0, kv/1073741824.0, cparams.io.ram_max/1073741824.0));
++        }
++        io_moe.ram_max = std::max<size_t>(cparams.io.ram_max - experts - kv, 1);
      }
  
      // init backends
-@@ -615,7 +630,8 @@ llama_context::llama_context(
+@@ -615,7 +664,8 @@ llama_context::llama_context(
              model.split_mode() == LLAMA_SPLIT_MODE_LAYER &&
              cparams.offload_kqv &&
              !model.has_tensor_overrides() &&
@@ -1931,7 +1973,7 @@ index ec6e84e..d337562 100644
  
          // pipeline parallelism requires support for async compute and events in all devices
          if (pipeline_parallel) {
-@@ -643,8 +659,11 @@ llama_context::llama_context(
+@@ -643,8 +693,11 @@ llama_context::llama_context(
              LLAMA_LOG_INFO("%s: pipeline parallelism enabled\n", __func__);
          }
  
@@ -1940,12 +1982,12 @@ index ec6e84e..d337562 100644
 +        // an MTP context runs only the nextn layers
 +        const bool nextn = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP;
 +        if (cparams.moe_cache_size > 0 && (!cparams.io.reveries || !nextn || llama_moe_cache::nextn_layers(model))) {
-+            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share, cparams.io, nextn);
++            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share, io_moe, nextn);
 +            moe_cache->init_prefetch_prompt(std::min(cparams.n_ctx, cparams.n_ubatch));
          } else if (llama_moe_cache::required(model)) {
              throw std::runtime_error("the experts that are not in host memory need a MoE cache (moe_cache_size > 0)");
          }
-@@ -658,6 +677,8 @@ llama_context::llama_context(
+@@ -658,6 +711,8 @@ llama_context::llama_context(
          }
      }
  
@@ -1954,7 +1996,7 @@ index ec6e84e..d337562 100644
      // Initialize the full vocabulary token ids for backend samplers.
      {
          const int n_vocab = model.vocab.n_tokens();
-@@ -862,6 +883,9 @@ void llama_context::sched_new(const sched_params & params) {
+@@ -862,6 +917,9 @@ void llama_context::sched_new(const sched_params & params) {
  
      ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
      ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
@@ -1964,7 +2006,7 @@ index ec6e84e..d337562 100644
  
      if (parent != nullptr) {
          sched_child = true;
-@@ -1081,6 +1105,48 @@ void llama_context::sched_reserve() {
+@@ -1081,6 +1139,48 @@ void llama_context::sched_reserve() {
          graph_has_logits = get_gf_res_reserve()->get_logits() != nullptr;
      }
  
@@ -2013,7 +2055,7 @@ index ec6e84e..d337562 100644
      // the margin covers the small graphs that need more than the measured one, and the alignment and padding of the banks
      for (const auto & [backend, need] : borrow_need) {
          const size_t ib     = std::find(backend_ptrs.begin(), backend_ptrs.end(), backend) - backend_ptrs.begin();
-@@ -2090,6 +2156,13 @@ bool llama_context::set_adapter_cvec(
+@@ -2090,6 +2190,13 @@ bool llama_context::set_adapter_cvec(
  }
  
  llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
@@ -2027,7 +2069,7 @@ index ec6e84e..d337562 100644
      if (mctx && !mctx->apply()) {
          LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
          ret = GGML_STATUS_FAILED;
-@@ -3315,7 +3388,6 @@ static void ubatch_prepare_reserve(
+@@ -3315,7 +3422,6 @@ static void ubatch_prepare_reserve(
  ggml_cgraph * llama_context::graph_reserve(
          uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes) {
      LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
@@ -2035,7 +2077,7 @@ index ec6e84e..d337562 100644
  
      if (n_tokens % n_seqs != 0) {
          n_tokens = ((n_tokens + (n_seqs - 1)) / n_seqs) * n_seqs; // round to next multiple of n_seqs
-@@ -3341,6 +3413,11 @@ ggml_cgraph * llama_context::graph_reserve(
+@@ -3341,6 +3447,11 @@ ggml_cgraph * llama_context::graph_reserve(
  
      ubatch_prepare_reserve(ubatch, n_outputs, sampling.samplers, cparams.n_outputs_max_per_seq);
  
@@ -2047,7 +2089,7 @@ index ec6e84e..d337562 100644
      auto * res = gf_res_reserve.get();
  
      const auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type));
-@@ -3478,11 +3555,19 @@ ggml_status llama_context::graph_compute(
+@@ -3478,11 +3589,19 @@ ggml_status llama_context::graph_compute(
  bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
      auto * lctx = static_cast<llama_context *>(user_data);
  
@@ -2067,7 +2109,7 @@ index ec6e84e..d337562 100644
      auto & st = lctx->copy_experts;
  
      // the ids must be computed before the split starts, so only the first node of the split is considered
-@@ -3602,6 +3687,7 @@ llm_graph_cb llama_context::graph_get_cb() const {
+@@ -3602,6 +3721,7 @@ llm_graph_cb llama_context::graph_get_cb() const {
  class llama_io_write_layout : public llama_io_write_i {
  public:
      bool layout_only() const override { return true; }
@@ -2075,7 +2117,7 @@ index ec6e84e..d337562 100644
  
      void write(const void * src, size_t size) override {
          const auto * bytes = static_cast<const uint8_t *>(src);
-@@ -3666,6 +3752,8 @@ class llama_io_write_dummy : public llama_io_write_i {
+@@ -3666,6 +3786,8 @@ class llama_io_write_dummy : public llama_io_write_i {
  public:
      llama_io_write_dummy(bool skip_tensors) : skip_tensors(skip_tensors) {}
  
@@ -2084,7 +2126,7 @@ index ec6e84e..d337562 100644
      void write(const void * /* src */, size_t size) override {
          size_written += size;
      }
-@@ -4532,6 +4620,73 @@ void llama_context::perf_reset() {
+@@ -4532,6 +4654,73 @@ void llama_context::perf_reset() {
      // note: the reallocation counters are not reset - they track the lifetime totals for this context
  }
  
@@ -2158,7 +2200,7 @@ index ec6e84e..d337562 100644
  llama_memory_breakdown llama_context::memory_breakdown() const {
      std::map<ggml_backend_buffer_type_t, llama_memory_breakdown_data> ret;
      for (const auto & [buft, size] : model.memory_breakdown()) {
-@@ -4814,6 +4969,29 @@ void llama_context::opt_epoch(
+@@ -4814,6 +5003,30 @@ void llama_context::opt_epoch(
  // interface implementation
  //
  
@@ -2182,13 +2224,14 @@ index ec6e84e..d337562 100644
 +        /*.gemm                =*/ true,
 +        /*.ram_lock            =*/ false,
 +        /*.fuse                =*/ true,
++        /*.ram_max             =*/ 0,
 +    };
 +}
 +
  llama_context_params llama_context_default_params() {
      llama_context_params result = {
          /*.n_ctx                       =*/ 512,
-@@ -4843,6 +5021,7 @@ llama_context_params llama_context_default_params() {
+@@ -4843,6 +5056,7 @@ llama_context_params llama_context_default_params() {
          /*.type_v                      =*/ GGML_TYPE_F16,
          /*.moe_cache_size              =*/ 0,
          /*.moe_cache_cpu_share         =*/ 0.0f,
@@ -2196,7 +2239,7 @@ index ec6e84e..d337562 100644
          /*.abort_callback              =*/ nullptr,
          /*.abort_callback_data         =*/ nullptr,
          /*.embeddings                  =*/ false,
-@@ -5600,6 +5779,22 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
+@@ -5600,6 +5814,22 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
      return ctx->memory_breakdown();
  }
  
@@ -2219,7 +2262,7 @@ index ec6e84e..d337562 100644
  llama_test_moe_cache_borrow_info llama_test_get_moe_cache_borrow_info(const struct llama_context * ctx, ggml_backend_dev_t dev) {
      return ctx->moe_cache_borrow_info(dev);
  }
-@@ -5608,6 +5803,10 @@ size_t llama_get_moe_cache_borrow_size(const struct llama_context * ctx, ggml_ba
+@@ -5608,6 +5838,10 @@ size_t llama_get_moe_cache_borrow_size(const struct llama_context * ctx, ggml_ba
      return ctx->moe_cache_borrow_size(dev);
  }
  
@@ -3621,7 +3664,7 @@ index 118e2a9..823ab9f 100644
      void create_tensor_gate_up_exps(llama_layer & layer, int bid, int64_t n_embd_,
                  int64_t n_ff_, int64_t n_expert_, int flags);
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
-index dfa0504..0d88f66 100644
+index dfa0504..4e1f9dc 100644
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
 @@ -6,6 +6,7 @@
@@ -4396,7 +4439,7 @@ index dfa0504..0d88f66 100644
          // the device is done after the downloads, also with the calls of serve()
          for (group & g : groups) {
              download(g);
-@@ -2043,6 +2507,228 @@ struct llama_moe_cache::impl {
+@@ -2043,6 +2507,238 @@ struct llama_moe_cache::impl {
          return res;
      }
  
@@ -4416,7 +4459,17 @@ index dfa0504..0d88f66 100644
 +        if (id < 0) {
 +            return;
 +        }
-+        auto res = std::make_unique<llama_moe_ram>(ggml_backend_get_device(devices[id].backend), io.expert_ram, io.expert_heat ? io.expert_heat : "", io.ram_lock);
++        // ram-max: what the KV cache left
++        size_t budget = io.expert_ram;
++        if (io.ram_max > 0 && budget > io.ram_max) {
++            if (io.ram_max < ram_min()) {
++                why_ram = "the RAM limit (ram-max) leaves too little for the experts";
++                return;
++            }
++            LLAMA_LOG_WARN("%s: RAM for the experts lowered from %.2f to %.2f GiB: the RAM limit (ram-max)\n", __func__, budget/1073741824.0, io.ram_max/1073741824.0);
++            budget = io.ram_max;
++        }
++        auto res = std::make_unique<llama_moe_ram>(ggml_backend_get_device(devices[id].backend), budget, io.expert_heat ? io.expert_heat : "", io.ram_lock);
 +        for (const auto & m : mappings) {
 +            if (!res->add_file(m.path.c_str(), (const uint8_t *) m.addr, m.size)) {
 +                why_ram = "the drive or its file system does not allow direct I/O";
@@ -4625,7 +4678,7 @@ index dfa0504..0d88f66 100644
      // the state of group ig on the device, if the device can look up and fill the group within the graph
      void init_dev(int32_t ig, bool no_alloc) {
          group & g = groups[ig];
-@@ -2106,6 +2792,11 @@ struct llama_moe_cache::impl {
+@@ -2106,6 +2802,11 @@ struct llama_moe_cache::impl {
          }
          ggml_backend_t backend = devices[g.id].backend;
  
@@ -4637,7 +4690,7 @@ index dfa0504..0d88f66 100644
          // the fill op reads the host experts at their host address (none if the model has no data), so they must be in host memory of the device
          ggml_backend_buffer_type_t buft_host = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backend));
          if (buft_host == nullptr) {
-@@ -2276,7 +2967,7 @@ struct llama_moe_cache::impl {
+@@ -2276,7 +2977,7 @@ struct llama_moe_cache::impl {
      bool lookup_in_graph(const llm_graph_context & g, int32_t ig) const {
          const group & grp = groups[ig];
          const int64_t n_tokens = g.ubatch.n_tokens;
@@ -4646,7 +4699,7 @@ index dfa0504..0d88f66 100644
              std::min<int64_t>(n_tokens*n_expert_used, grp.lru.n_expert) <= grp.n_slots && (!is_borrowed(ig) || build_has_banks(grp.id)) &&
              (grp.dev.carry == nullptr || host_threads_spare(g.cparams, n_tokens));
      }
-@@ -2370,9 +3061,54 @@ struct llama_moe_cache::impl {
+@@ -2370,9 +3071,54 @@ struct llama_moe_cache::impl {
  
      ggml_tensor * get_experts(const ggml_tensor * w, int32_t il) const {
          const binding * pb = find_binding(w, il);
@@ -4701,7 +4754,7 @@ index dfa0504..0d88f66 100644
      ggml_tensor * get_experts(const binding & b) const {
          const int32_t ig = layers[b.il].ig;
          if (is_borrowed(ig)) {
-@@ -2394,7 +3130,8 @@ struct llama_moe_cache::impl {
+@@ -2394,7 +3140,8 @@ struct llama_moe_cache::impl {
          return b.scales[kind];
      }
  
@@ -4711,7 +4764,7 @@ index dfa0504..0d88f66 100644
          const auto it_dev = std::find_if(devices.begin(), devices.end(), [&](const device & d) { return d.backend == backend; });
          if (it_dev == devices.end()) {
              return 0;
-@@ -2431,7 +3168,7 @@ struct llama_moe_cache::impl {
+@@ -2431,7 +3178,7 @@ struct llama_moe_cache::impl {
          ggml_tensor * dst_view = ggml_view_3d(ctx_views.get(), dst,  dst->ne[0],  dst->ne[1],  n, dst->nb[1],  dst->nb[2],  e*dst->nb[2]);
          ggml_backend_view_init(src_view);
          ggml_backend_view_init(dst_view);
@@ -4720,7 +4773,7 @@ index dfa0504..0d88f66 100644
  
          stats_copy.hits  += n;
          stats_copy.bytes += ggml_nbytes(src_view);
-@@ -2439,24 +3176,18 @@ struct llama_moe_cache::impl {
+@@ -2439,24 +3186,18 @@ struct llama_moe_cache::impl {
          return n;
      }
  
@@ -4755,7 +4808,7 @@ index dfa0504..0d88f66 100644
          // the get_rows that looks up the slots of the selected experts
          const int n_nodes = ggml_graph_n_nodes(graph);
          const ggml_tensor * lookup = nullptr;
-@@ -2467,6 +3198,9 @@ struct llama_moe_cache::impl {
+@@ -2467,6 +3208,9 @@ struct llama_moe_cache::impl {
              }
          }
          GGML_ASSERT(lookup != nullptr);
@@ -4765,7 +4818,7 @@ index dfa0504..0d88f66 100644
  
          // the selected experts must be computed in an earlier split
          // the scheduler starts a new split at the lookup because it reads a host weight, unless the lookup is the first node of its split
-@@ -2479,44 +3213,471 @@ struct llama_moe_cache::impl {
+@@ -2479,44 +3223,471 @@ struct llama_moe_cache::impl {
              }
          }
          GGML_ASSERT(ggml_is_contiguous(sel));
@@ -4797,7 +4850,7 @@ index dfa0504..0d88f66 100644
 +        guess_now = nullptr;
 +        if (in.size == 0) {
 +            return;
-         }
++        }
 +        for (size_t id = 0; id < devices.size(); ++id) {
 +            device & d = devices[id];
 +            if (d.ahead && (!d.buf_scratch || ggml_backend_buffer_get_size(d.buf_scratch.get()) < in.size)) {
@@ -4834,7 +4887,7 @@ index dfa0504..0d88f66 100644
 +        if (!in.computed) {
 +            in.computed = true;
 +            return;
-+        }
+         }
 +        for (size_t id = 0; id < devices.size(); ++id) {
 +            // the largest one speaks for all
 +            int32_t largest = -1;
@@ -4980,8 +5033,7 @@ index dfa0504..0d88f66 100644
 +        d.guess_open = u.copied.get();
 +        stats_guess.fetched += u.fills.size();
 +    }
- 
--        // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
++
 +    size_t check_guess(int32_t il, size_t n_missing) {
 +        layer & l = layers[il];
 +        auto  & u = l.guess;
@@ -5003,7 +5055,8 @@ index dfa0504..0d88f66 100644
 +        u.n_tokens = 0;
 +        return n_right;
 +    }
-+
+ 
+-        // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
 +    bool build_guess(const llm_graph_context & g, int32_t il, ggml_tensor * logits) {
 +        auto & item = guess_build->items[il];
 +        moe_cache_early early = { g.ctx0, weights, building.known, guess_build->ctx.get(), guess_input::max_tensors };
@@ -5265,7 +5318,7 @@ index dfa0504..0d88f66 100644
          size_t bytes = 0;
          for (size_t ip = 0; ip < l.experts.size(); ++ip) {
              const ggml_tensor * w    = l.experts[ip];
-@@ -2525,17 +3686,19 @@ struct llama_moe_cache::impl {
+@@ -2525,17 +3696,19 @@ struct llama_moe_cache::impl {
              const bool use_reader    = reader && !pins.has(w);
              for (size_t i = 0; i < fills.size();) {
                  size_t n = 1;
@@ -5288,7 +5341,7 @@ index dfa0504..0d88f66 100644
                      }
                  }
                  bytes += n*expert_size;
-@@ -2543,7 +3706,7 @@ struct llama_moe_cache::impl {
+@@ -2543,7 +3716,7 @@ struct llama_moe_cache::impl {
                      if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
                          const int64_t rows = g.scale_rows[ip][k];
                          const size_t scale_size = rows*sizeof(float);
@@ -5297,7 +5350,7 @@ index dfa0504..0d88f66 100644
                          bytes += n*scale_size;
                      }
                  }
-@@ -2552,9 +3715,142 @@ struct llama_moe_cache::impl {
+@@ -2552,9 +3725,142 @@ struct llama_moe_cache::impl {
          }
  
          if (!uploads.empty()) {
@@ -5441,7 +5494,7 @@ index dfa0504..0d88f66 100644
  
          stats & st = ids.size() <= (size_t) 8*n_expert_used ? stats_small : stats_large;
          st.hits   += n_hit;
-@@ -2562,7 +3858,7 @@ struct llama_moe_cache::impl {
+@@ -2562,7 +3868,7 @@ struct llama_moe_cache::impl {
          st.cpu    += cpu.size();
          st.bytes  += bytes;
  
@@ -5450,7 +5503,7 @@ index dfa0504..0d88f66 100644
          ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
  
          return true;
-@@ -2762,7 +4058,15 @@ struct llama_moe_cache::impl {
+@@ -2762,7 +4068,15 @@ struct llama_moe_cache::impl {
      // the banks are the first leafs of the graphs of small ubatches, so the graph allocator puts them at the start of the compute buffer
      // as outputs they are not overwritten within a graph, so they keep the experts from one small graph to the next
      void build_borrow(const llm_graph_context & g, bool decoder) {
@@ -5467,7 +5520,7 @@ index dfa0504..0d88f66 100644
          if (!borrow_active()) {
              return;
          }
-@@ -2863,6 +4167,7 @@ struct llama_moe_cache::impl {
+@@ -2863,6 +4177,7 @@ struct llama_moe_cache::impl {
          }
      }
  
@@ -5475,7 +5528,7 @@ index dfa0504..0d88f66 100644
      void log_stats() const {
          auto log = [](const char * name, const stats & st) {
              const size_t n = st.hits + st.misses;
-@@ -2877,9 +4182,22 @@ struct llama_moe_cache::impl {
+@@ -2877,9 +4192,22 @@ struct llama_moe_cache::impl {
          if (stats_copy.hits > 0) {
              LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
          }
@@ -5498,7 +5551,7 @@ index dfa0504..0d88f66 100644
          for (const device & d : devices) {
              if (d.borrow.ig >= 0) {
                  LLAMA_LOG_INFO("llama_moe_cache: %s compute buffer: %zu layers, %d slots, filled %lld times\n", ggml_backend_buft_name(d.buft),
-@@ -2889,8 +4207,19 @@ struct llama_moe_cache::impl {
+@@ -2889,8 +4217,19 @@ struct llama_moe_cache::impl {
      }
  };
  
@@ -5520,7 +5573,7 @@ index dfa0504..0d88f66 100644
  }
  
  llama_moe_cache::~llama_moe_cache() = default;
-@@ -2905,8 +4234,8 @@ bool llama_moe_cache::required(const llama_model & model) {
+@@ -2905,8 +4244,8 @@ bool llama_moe_cache::required(const llama_model & model) {
      return false;
  }
  
@@ -5531,7 +5584,7 @@ index dfa0504..0d88f66 100644
  }
  
  std::vector<ggml_tensor *> llama_moe_cache::get_experts_all(const ggml_tensor * w) const {
-@@ -2924,15 +4253,296 @@ std::vector<ggml_tensor *> llama_moe_cache::get_experts_all(const ggml_tensor *
+@@ -2924,15 +4263,296 @@ std::vector<ggml_tensor *> llama_moe_cache::get_experts_all(const ggml_tensor *
  
  void llama_moe_cache::set_matmul_backend(const llm_graph_context & g, ggml_tensor * mm, const ggml_tensor * w, int32_t il) const {
      const auto * b = pimpl->find_binding(w, il);
@@ -5829,7 +5882,7 @@ index dfa0504..0d88f66 100644
      const int32_t il = layer.il;
      ggml_context * ctx0 = g.ctx0;
  
-@@ -2963,8 +4573,17 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+@@ -2963,8 +4583,17 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
          cpu_part = cpu_part && !(w != nullptr && g.hdmd != nullptr && g.hdmd->rot.count(w) > 0);
      }
  
@@ -5849,7 +5902,7 @@ index dfa0504..0d88f66 100644
      if (slot_map == nullptr) {
          return skip();
      }
-@@ -3058,6 +4677,9 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+@@ -3058,6 +4687,9 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
      }
      ggml_backend_sched_set_tensor_backend(g.sched, slots, pimpl->backend(il));
      g.cb(slots, "ffn_moe_slots", il);
@@ -5859,7 +5912,7 @@ index dfa0504..0d88f66 100644
  
      pimpl->layers[il].n_used = (int32_t) selected_experts->ne[0];
  
-@@ -3144,6 +4766,10 @@ int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor
+@@ -3144,6 +4776,10 @@ int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor
  }
  
  bool llama_moe_cache::upload_experts(const ggml_tensor * w, ggml_tensor * dst, size_t offset, size_t size) {
@@ -5870,7 +5923,7 @@ index dfa0504..0d88f66 100644
      if (!pimpl->reader || pimpl->pins.has(w)) {
          return false;
      }
-@@ -3153,9 +4779,12 @@ bool llama_moe_cache::upload_experts(const ggml_tensor * w, ggml_tensor * dst, s
+@@ -3153,9 +4789,12 @@ bool llama_moe_cache::upload_experts(const ggml_tensor * w, ggml_tensor * dst, s
  
  void llama_moe_cache::flush_uploads(ggml_backend_t backend) {
      if (!pimpl->uploads.empty()) {
@@ -5884,7 +5937,7 @@ index dfa0504..0d88f66 100644
  }
  
  uint32_t llama_moe_cache::borrow_n_tokens() const {
-@@ -3190,6 +4819,7 @@ bool llama_moe_cache::borrow_active() const {
+@@ -3190,6 +4829,7 @@ bool llama_moe_cache::borrow_active() const {
  }
  
  void llama_moe_cache::borrow_invalidate() {
