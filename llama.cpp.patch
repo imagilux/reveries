@@ -2546,7 +2546,7 @@ index 0f78dd9..43f1f12 100644
      virtual size_t n_bytes() = 0;
  
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index 129bb6d..78e713b 100644
+index 129bb6d..85b77f4 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -1,4 +1,5 @@
@@ -3005,7 +3005,18 @@ index 129bb6d..78e713b 100644
  void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
      // fill the cell rows of each slice
      if (attn_mask.rows && attn_mask.rows->buffer) {
-@@ -2523,7 +2845,14 @@ const slot_info_vec_t *   sinfos_in) {
+@@ -2395,6 +2717,10 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
+         return;
+     }
+ 
++    if (tier && (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE)) {
++        throw std::runtime_error("the KV cache rows in RAM and a file cannot be kept on the device");
++    }
++
+     io.write(&n_stream, sizeof(n_stream));
+ 
+     if (io.layout_only()) {
+@@ -2523,7 +2849,14 @@ const slot_info_vec_t *   sinfos_in) {
          slot_info sinfo;
  
          bool res = true;
@@ -3021,11 +3032,12 @@ index 129bb6d..78e713b 100644
  
          try {
              res = res && state_read_data(io, strm, cell_count, sinfo);
-@@ -2575,6 +2904,54 @@ void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t
+@@ -2575,6 +2908,35 @@ void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t
      }
  }
  
-+// the rows of a tier go through host memory in parts
++// the rows of a tier go through host memory in parts, as
++// bytes: the host I/O defers write_tensor and read_tensor
 +void llama_kv_cache::state_write_tier(llama_io_write_i & io, uint32_t ikv, uint32_t first, uint32_t n, bool is_v) const {
 +    ggml_tensor * t_all = is_v ? layers[ikv].v : layers[ikv].k;
 +    const size_t row = t_all->nb[1];
@@ -3034,49 +3046,29 @@ index 129bb6d..78e713b 100644
 +        return;
 +    }
 +    const uint32_t chunk = (uint32_t) std::min<size_t>(n, std::max<size_t>(1, (32u << 20)/row));
-+    ggml_backend_buffer_ptr buf { ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), (size_t) chunk*row) };
-+    if (!buf) {
-+        throw std::runtime_error("failed to allocate memory for the KV cache rows");
-+    }
-+    uint8_t * data = (uint8_t *) ggml_backend_buffer_get_base(buf.get());
++    std::vector<uint8_t> data((size_t) chunk*row);
 +    for (uint32_t i = 0; i < n; i += chunk) {
 +        const uint32_t m = std::min(chunk, n - i);
-+        tier->get_rows(ikv, first + i, m, is_v, data);
-+        ggml_init_params ip = { ggml_tensor_overhead(), nullptr, true };
-+        ggml_context_ptr ctx { ggml_init(ip) };
-+        ggml_tensor * t = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I8, (int64_t) m*row);
-+        if (ggml_backend_tensor_alloc(buf.get(), t, data) != GGML_STATUS_SUCCESS) {
-+            throw std::runtime_error("failed to write the KV cache rows");
-+        }
-+        io.write_tensor(t, 0, (size_t) m*row);
++        tier->get_rows(ikv, first + i, m, is_v, data.data());
++        io.write(data.data(), (size_t) m*row);
 +    }
 +}
 +
 +void llama_kv_cache::state_read_tier(llama_io_read_i & io, uint32_t ikv, uint32_t first, uint32_t n, bool is_v) {
 +    const size_t row = layers[ikv].k->nb[1];
 +    const uint32_t chunk = (uint32_t) std::min<size_t>(n, std::max<size_t>(1, (32u << 20)/row));
-+    ggml_backend_buffer_ptr buf { ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), (size_t) chunk*row) };
-+    if (!buf) {
-+        throw std::runtime_error("failed to allocate memory for the KV cache rows");
-+    }
-+    uint8_t * data = (uint8_t *) ggml_backend_buffer_get_base(buf.get());
++    std::vector<uint8_t> data((size_t) chunk*row);
 +    for (uint32_t i = 0; i < n; i += chunk) {
 +        const uint32_t m = std::min(chunk, n - i);
-+        ggml_init_params ip = { ggml_tensor_overhead(), nullptr, true };
-+        ggml_context_ptr ctx { ggml_init(ip) };
-+        ggml_tensor * t = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I8, (int64_t) m*row);
-+        if (ggml_backend_tensor_alloc(buf.get(), t, data) != GGML_STATUS_SUCCESS) {
-+            throw std::runtime_error("failed to read the KV cache rows");
-+        }
-+        io.read_tensor(t, 0, (size_t) m*row);
-+        tier->set_rows(ikv, first + i, m, is_v, data);
++        io.read(data.data(), (size_t) m*row);
++        tier->set_rows(ikv, first + i, m, is_v, data.data());
 +    }
 +}
 +
  void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t & cr) const {
      const auto & cells = v_cells[cr.strm];
  
-@@ -2607,7 +2984,11 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
+@@ -2607,7 +2969,11 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
          for (const auto & range : cr.data) {
              const size_t range_size = range.second - range.first;
              const size_t buf_size = range_size * k_size_row;
@@ -3089,7 +3081,7 @@ index 129bb6d..78e713b 100644
          }
      }
  
-@@ -2634,7 +3015,11 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
+@@ -2634,7 +3000,11 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
              for (const auto & range : cr.data) {
                  const size_t range_size = range.second - range.first;
                  const size_t buf_size = range_size * v_size_row;
@@ -3102,7 +3094,7 @@ index 129bb6d..78e713b 100644
              }
          }
      } else {
-@@ -2857,6 +3242,8 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
+@@ -2857,6 +3227,8 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
  bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo) {
      auto & cells = v_cells[strm];
  
@@ -3111,7 +3103,7 @@ index 129bb6d..78e713b 100644
      // batch the scatter reads per contiguous run of destination indices
      // from inclusive, to exclusive - same convention as cell_ranges_t
      // contiguous cells yield a single run covering the whole block
-@@ -2937,7 +3324,11 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
+@@ -2937,7 +3309,11 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
          }
  
          for (const auto & r : runs) {
@@ -3124,7 +3116,7 @@ index 129bb6d..78e713b 100644
          }
      }
  
-@@ -2971,7 +3362,11 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
+@@ -2971,7 +3347,11 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
              }
  
              for (const auto & r : runs) {
@@ -3137,7 +3129,7 @@ index 129bb6d..78e713b 100644
              }
          }
      } else {
-@@ -3062,7 +3457,8 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
+@@ -3062,7 +3442,8 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
      seq_rm(seq_id, -1, -1);
  
      // zero the K/V data of the failed restore attempt - the attention can still read the data of free cells
@@ -3147,7 +3139,7 @@ index 129bb6d..78e713b 100644
          return;
      }
  
-@@ -3283,6 +3679,51 @@ void llama_kv_cache_context::set_input_attn_mask(const llm_attn_mask & attn_mask
+@@ -3283,6 +3664,51 @@ void llama_kv_cache_context::set_input_attn_mask(const llm_attn_mask & attn_mask
      kv->set_input_attn_mask(attn_mask, ubatch, causal_attn);
  }
  
@@ -6744,7 +6736,7 @@ index 6a9a0e1..a0dccb5 100644
  
          ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
 diff --git a/tests/test-llama-archs.cpp b/tests/test-llama-archs.cpp
-index 98713f1..c0a1f38 100644
+index 98713f1..6bf5419 100644
 --- a/tests/test-llama-archs.cpp
 +++ b/tests/test-llama-archs.cpp
 @@ -191,6 +191,7 @@ static void usage(char ** argv) {
@@ -6994,7 +6986,153 @@ index 98713f1..c0a1f38 100644
      if (n_tests == 0) {
          LOG("Summary: no tests executed\n");
      } else if (n_failed == 0) {
-@@ -2340,6 +2453,17 @@ int main(int argc, char ** argv) {
+@@ -2222,6 +2335,145 @@ static int test_llama4_rope_pattern(const size_t seed, const float stdev, const
+     return n_failed == 0 ? 0 : 1;
+ }
+ 
++// a part of K and V in a file (kv-ram): a state saved in host
++// memory, as by the prompt cache of the server, gives the same
++// logits in another context
++static int test_kv_file_state(const size_t seed, const float stdev, const int verbosity, const char * target_backend) {
++    struct user_data_t {
++        struct {
++            ggml_log_callback callback;
++            void * user_data;
++        } log_old;
++
++        int verbosity;
++
++        user_data_t(int verbosity) : verbosity(verbosity) {
++            llama_log_get(&log_old.callback, &log_old.user_data);
++        }
++    };
++    user_data_t ud(verbosity);
++
++    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
++        const user_data_t * ud = (const user_data_t *) user_data;
++        int verbosity = common_log_get_verbosity(level);
++        if (verbosity <= ud->verbosity) {
++            ud->log_old.callback(level, text, ud->log_old.user_data);
++        }
++    }, &ud);
++    const auto done = [&](int ret) {
++        llama_log_set(ud.log_old.callback, ud.log_old.user_data);
++        return ret;
++    };
++
++    ggml_backend_dev_t dev = nullptr;
++    for (size_t i = 0; i < ggml_backend_dev_count() && dev == nullptr; i++) {
++        ggml_backend_dev_t d = ggml_backend_dev_get(i);
++        if (ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_GPU &&
++                (target_backend == nullptr || strcmp(target_backend, ggml_backend_dev_name(d)) == 0)) {
++            dev = d;
++        }
++    }
++    if (dev == nullptr) {
++        LOG("KV file state: SKIP (no GPU)\n");
++        return done(0);
++    }
++
++    // the sizes of the GPU code, see kv_paging_missing
++    const llm_arch arch   = LLM_ARCH_NEMOCHONK;
++    const uint32_t n_ctx  = 81920;
++    const uint32_t n_fill = 76000; // more cells than rows in RAM
++    gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true, 4);
++    kv_writer ms(arch, gguf_ctx.get());
++    ms.add_kv(LLM_KV_CONTEXT_LENGTH,               n_ctx);
++    ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,         uint32_t(16));
++    ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,         uint32_t(256));
++    ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH,       uint32_t(256));
++    ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, uint32_t(4));
++    ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, uint32_t(128));
++    ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K,      uint32_t(2048));
++    llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, { dev });
++
++    const std::string dir = std::filesystem::temp_directory_path().string();
++    llama_context_params cp = llama_context_default_params();
++    cp.n_ctx               = n_ctx;
++    cp.n_threads           = 4;
++    cp.n_threads_batch     = 4;
++    cp.flash_attn_type     = LLAMA_FLASH_ATTN_TYPE_ENABLED;
++    cp.io_engine           = io_engine_for_part();
++    cp.io_engine.kv_paging = 1;
++    cp.io_engine.kv_pool   = 256;
++    cp.io_engine.kv_ram    = 0.5f;
++    cp.io_engine.kv_dir    = dir.c_str();
++    const auto new_ctx = [&]() {
++        llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
++        if (!ctx) {
++            throw std::runtime_error("failed to create llama context");
++        }
++        return ctx;
++    };
++
++    llama_context_ptr ctx = new_ctx();
++    const llama_io_engine_info info = llama_get_io_engine_info(ctx.get());
++    if (info.kv_slots == 0 || info.kv_slots >= n_fill) {
++        LOG("KV file state: SKIP (%s)\n", info.why_kv_paging.empty() ? "no KV file" : info.why_kv_paging.c_str());
++        return done(0);
++    }
++
++    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
++    const std::vector<llama_token> tokens = get_tokens(n_fill + 1, n_vocab, seed);
++    const uint32_t n_batch = llama_n_batch(ctx.get());
++    for (uint32_t i = 0; i < n_fill; i += n_batch) {
++        decode_range(ctx.get(), tokens.data() + i, std::min(n_batch, n_fill - i), i, 0, false);
++    }
++    const auto probe = [&](llama_context * lctx) {
++        decode_range(lctx, tokens.data() + n_fill, 1, n_fill, 0, true);
++        const float * logits = llama_get_logits_ith(lctx, 0);
++        return std::vector<float>(logits, logits + n_vocab);
++    };
++
++    std::vector<uint8_t> seq(llama_state_seq_get_size(ctx.get(), 0));
++    std::vector<uint8_t> all(llama_state_get_size(ctx.get()));
++    std::vector<std::string> failed;
++    if (seq.empty() || llama_state_seq_get_data(ctx.get(), seq.data(), seq.size(), 0) != seq.size()) {
++        failed.push_back("save of the chat");
++    }
++    if (all.empty() || llama_state_get_data(ctx.get(), all.data(), all.size()) != all.size()) {
++        failed.push_back("save of the context");
++    }
++    const std::vector<float> ref = probe(ctx.get());
++
++    // a new context, with an empty file
++    ctx = new_ctx();
++    const auto compare = [&](const std::vector<float> & got, const char * what) {
++        if (memcmp(got.data(), ref.data(), ref.size()*sizeof(float)) != 0) {
++            failed.push_back(std::string(what) + " NMSE " + std::to_string(nmse(ref, got)));
++        }
++    };
++    if (llama_state_seq_set_data(ctx.get(), seq.data(), seq.size(), 0) != seq.size()) {
++        failed.push_back("restore of the chat");
++    }
++    std::vector<uint8_t> again(seq.size());
++    if (llama_state_seq_get_data(ctx.get(), again.data(), again.size(), 0) != again.size() || again != seq) {
++        failed.push_back("chat saved again");
++    }
++    compare(probe(ctx.get()), "chat");
++    llama_memory_clear(llama_get_memory(ctx.get()), true);
++    if (llama_state_set_data(ctx.get(), all.data(), all.size()) != all.size()) {
++        failed.push_back("restore of the context");
++    }
++    compare(probe(ctx.get()), "context");
++    // the rows cannot stay on the device: an error
++    ud.verbosity = LOG_LEVEL_OUTPUT;
++    if (llama_state_seq_get_size_ext(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) != 0) {
++        failed.push_back("kept on the device");
++    }
++    ud.verbosity = verbosity;
++
++    LOG("KV file state: %u of %u rows in RAM, %u cells: %s\n", info.kv_slots, info.kv_rows, n_fill,
++            failed.empty() ? "OK" : ("FAIL (" + string_join(failed, ", ") + ")").c_str());
++    return done(failed.empty() ? 0 : 1);
++}
++
+ static bool add_rpc_devices(const std::string & endpoints) {
+     ggml_backend_reg_t rpc_reg = ggml_backend_reg_by_name("RPC");
+     if (rpc_reg == nullptr) {
+@@ -2340,6 +2592,17 @@ int main(int argc, char ** argv) {
              }
          } else if (strcmp(argv[i], "--kv-shift") == 0) {
              kv_shift = true;
@@ -7012,6 +7150,18 @@ index 98713f1..c0a1f38 100644
          } else {
              LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
              usage(argv);
+@@ -2361,7 +2624,10 @@ int main(int argc, char ** argv) {
+         if (kv_shift) {
+             return test_kv_shift(arch_filter, seed, stdev, verbosity);
+         }
+-        const int ret = test_backends(arch_filter, seed, stdev, verbosity, target_backend);
++        int ret = test_backends(arch_filter, seed, stdev, verbosity, target_backend);
++        if (ret == 0 && arch_matches(arch_filter, LLM_ARCH_NEMOCHONK)) {
++            ret = test_kv_file_state(seed, stdev, verbosity, target_backend);
++        }
+         if (ret == 0 && arch_matches(arch_filter, LLM_ARCH_LLAMA4) && target_backend == nullptr) {
+             return test_llama4_rope_pattern(seed, stdev, verbosity);
+         }
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
 index c7ce06a..2edef8b 100644
 --- a/tools/server/server-context.cpp
