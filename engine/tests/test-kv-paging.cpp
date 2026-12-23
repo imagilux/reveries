@@ -36,6 +36,7 @@ struct params {
     bool    ties;    // many keys are equal
     bool    gather;  // load only the picked rows
     int64_t first = 0; // the cells before this one belong to other chats
+    bool    near  = false; // picks may differ where scores tie within rounding (gemm)
 };
 
 static void run(ggml_backend_t backend, const params & p) {
@@ -84,6 +85,7 @@ static void run(ggml_backend_t backend, const params & p) {
     if (n_tokens < 8) {
         scores = ggml_cont(ctx, ggml_view_2d(ctx, scores, n_kv, n_tokens, scores->nb[1], 0));
     }
+    ggml_set_output(scores);
     ggml_tensor * top    = ggml_top_k(ctx, scores, n_top_ref);
     ggml_tensor * tmask  = ggml_top_k_mask(ctx, mask, top, nullptr, nullptr, nullptr);
     ggml_tensor * ref    = ggml_flash_attn_ext(ctx, ggml_cont(ctx, ggml_permute(ctx, q, 0, 3, 2, 1)), ggml_reshape_3d(ctx, k1, n_embd, n_kv, 1), ggml_reshape_3d(ctx, v1, n_embd, n_kv, 1), tmask, scale, 0.0f, 0.0f);
@@ -217,6 +219,11 @@ static void run(ggml_backend_t backend, const params & p) {
     for (int32_t & c : d_picks) {
         c += c >= 0 && !p.gather ? (int32_t) first : 0;
     }
+    std::vector<float> d_scores;
+    if (p.near) {
+        d_scores.resize(ggml_nelements(scores));
+        ggml_backend_tensor_get(scores, d_scores.data(), 0, ggml_nbytes(scores));
+    }
     bool same = true;
     for (int64_t t = 0; t < n_tokens && same; ++t) {
         std::vector<int32_t> want;
@@ -234,6 +241,21 @@ static void run(ggml_backend_t backend, const params & p) {
             want.resize(n_top, -1);
         }
         same = want == got;
+        if (!same && p.near) {
+            // a differing pick must tie the last kept score
+            std::vector<int32_t> a, b, diff;
+            std::copy_if(want.begin(), want.end(), std::back_inserter(a), [](int32_t c) { return c >= 0; });
+            std::copy_if(got.begin(),  got.end(),  std::back_inserter(b), [](int32_t c) { return c >= 0; });
+            std::sort(a.begin(), a.end());
+            std::sort(b.begin(), b.end());
+            std::set_symmetric_difference(a.begin(), a.end(), b.begin(), b.end(), std::back_inserter(diff));
+            const float * row = d_scores.data() + t*n_kv;
+            float cut = INFINITY;
+            for (int32_t c : a) {
+                cut = std::min(cut, row[c]);
+            }
+            same = std::all_of(diff.begin(), diff.end(), [&](int32_t c) { return fabsf(row[c] - cut) <= 1e-5f*std::max(fabsf(cut), 1.0f); });
+        }
     }
     check(same, "picks differ", name);
 
@@ -710,6 +732,22 @@ int main(int argc, char ** argv) {
         ggml_backend_dev_t dev = ggml_backend_dev_get(i);
         if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU || ggml_backend_dev_host_buffer_type(dev) == nullptr) {
             continue;
+        }
+        // the prompt chunks again with reveries,gemm
+        {
+            ggml_backend_ptr gemm(ggml_backend_dev_init(dev, "reveries,gemm"));
+            printf("testing %s (%s) with reveries,gemm\n", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev));
+            for (int64_t n_kv : { 2048, 12544, 65536, 100096 }) {
+                for (int64_t n_tokens : { 33, 500 }) {
+                    if (n_tokens*n_kv > 40000000) {
+                        continue;
+                    }
+                    run(gemm.get(), { n_kv, n_tokens, n_tokens, 1, 1.0f, false, false, 0, true });
+                    run(gemm.get(), { n_kv, n_tokens, 16,       3, 0.7f, false, false, 0, true });
+                    run(gemm.get(), { n_kv, n_tokens, 8, 2, 0.9f, true, false, 0, true });
+                    run(gemm.get(), { n_kv, n_tokens, 16, 1, 1.0f, false, false, n_kv/2/256*256, true });
+                }
+            }
         }
         ggml_backend_ptr backend(ggml_backend_dev_init(dev, nullptr));
         printf("testing %s (%s)\n", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev));

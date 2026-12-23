@@ -1,10 +1,12 @@
 // sparse attention with K and V in pinned host memory
 
+#include "common-arch.cuh"
 #include "common-context.cuh"
 #include "common-launch.cuh"
 #include "common-reduce.cuh"
 #include "convert.cuh"
 #include "kv-paging.cuh"
+#include "mma.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -376,6 +378,139 @@ static __global__ void __launch_bounds__(KV_SCORE_KEYS) kv_score_walk_kernel(
     }
 }
 
+// gemm: matrix cores score prompt chunks; a wave takes 4
+// tokens (16 rows: token and head), the keys come in tiles
+// of 64; q is split in a 16-bit part and its 16-bit rest,
+// so the scores keep about 22 bits of q
+#define KV_WMMA_TOKENS 32
+#define KV_WMMA_KEYS   64
+#define KV_WMMA_PAD    (KV_N_EMBD + 8) // halves per row
+
+static __global__ void __launch_bounds__(256) kv_score_wmma_kernel(
+        const float * q, const half * keys, const float * w, const int32_t * pos, const uint32_t * bits, const int32_t * toks, float * scores,
+        const int64_t n_kv, const int n_tokens, const int n_split) {
+#if defined(AMD_WMMA_AVAILABLE) && defined(RDNA4) // a lane holds 8 whole rows
+    using namespace ggml_cuda_mma;
+    constexpr data_layout il = get_input_data_layout();
+    typedef tile<16, 8, half2, il>                   tile_in;
+    typedef tile<16, 16, float, DATA_LAYOUT_J_MAJOR> tile_acc;
+    constexpr int N_ET = KV_N_EMBD/16;
+    static_assert(2*KV_WMMA_KEYS == KV_WMMA_TOKENS*KV_N_HEAD, "rows of q and of two key tiles");
+
+    // q of 32 tokens, staged twice, then two key tiles
+    __shared__ half    s_rows[2*KV_WMMA_KEYS*KV_WMMA_PAD];
+    __shared__ float   s_w[KV_WMMA_TOKENS][KV_N_HEAD];
+    __shared__ int32_t s_tok[KV_WMMA_TOKENS][2];
+
+    // the tiles take the lane from threadIdx.x
+    const int tid  = threadIdx.y*32 + threadIdx.x;
+    const int wave = threadIdx.y;
+    const int tok0 = blockIdx.y*KV_WMMA_TOKENS;
+
+    for (int i = tid; i < KV_WMMA_TOKENS*KV_N_HEAD; i += 256) {
+        const int t = i / KV_N_HEAD;
+        s_w[t][i % KV_N_HEAD] = tok0 + t < n_tokens ? w[(int64_t) (tok0 + t)*KV_N_HEAD + i % KV_N_HEAD] : 0.0f;
+    }
+    for (int t = tid; t < KV_WMMA_TOKENS; t += 256) {
+        s_tok[t][0] = tok0 + t < n_tokens ? toks[2*(tok0 + t) + 0] : -1;
+        s_tok[t][1] = tok0 + t < n_tokens ? toks[2*(tok0 + t) + 1] : 0;
+    }
+
+    // q into registers, row 4*token + head
+    tile_in a_hi[N_ET];
+    tile_in a_lo[N_ET];
+    for (int part = 0; part < 2; ++part) {
+        for (int i = tid; i < KV_WMMA_TOKENS*KV_N_HEAD*(KV_N_EMBD/4); i += 256) {
+            const int r = i / (KV_N_EMBD/4);
+            const int c = i % (KV_N_EMBD/4);
+            float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (tok0 + r/KV_N_HEAD < n_tokens) {
+                v = ((const float4 *) (q + ((int64_t) tok0*KV_N_HEAD + r)*KV_N_EMBD))[c];
+            }
+            const float x[4] = { v.x, v.y, v.z, v.w };
+            half h[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const half hi = __float2half(x[j]);
+                h[j] = part == 0 ? hi : __float2half(x[j] - __half2float(hi));
+            }
+            ggml_cuda_memcpy_1<sizeof(h)>(&s_rows[r*KV_WMMA_PAD + 4*c], h);
+        }
+        __syncthreads();
+#pragma unroll
+        for (int et = 0; et < N_ET; ++et) {
+            load_generic(part == 0 ? a_hi[et] : a_lo[et], (const half2 *) &s_rows[(16*wave)*KV_WMMA_PAD + 16*et], KV_WMMA_PAD/2);
+        }
+        __syncthreads();
+    }
+
+    const int64_t n_tiles = n_kv/KV_WMMA_KEYS;
+    constexpr int N_LOADS = KV_WMMA_KEYS*(KV_N_EMBD/8)/256;
+    int4 xs[N_LOADS];
+    auto load = [&](const int64_t tile) {
+#pragma unroll
+        for (int u = 0; u < N_LOADS; ++u) {
+            const int i = tid + u*256;
+            xs[u] = ((const int4 *) (keys + (tile*KV_WMMA_KEYS + i/(KV_N_EMBD/8))*KV_N_EMBD))[i % (KV_N_EMBD/8)];
+        }
+    };
+    int64_t tile = blockIdx.x;
+    if (tile < n_tiles) {
+        load(tile);
+    }
+    for (int buf = 0; tile < n_tiles; tile += n_split, buf ^= 1) {
+        const int64_t key0 = tile*KV_WMMA_KEYS;
+        half * kb = s_rows + buf*KV_WMMA_KEYS*KV_WMMA_PAD;
+#pragma unroll
+        for (int u = 0; u < N_LOADS; ++u) {
+            const int i = tid + u*256;
+            ggml_cuda_memcpy_1<16>(&kb[(i/(KV_N_EMBD/8))*KV_WMMA_PAD + 8*(i % (KV_N_EMBD/8))], &xs[u]);
+        }
+        // past this, every wave is done with the other buffer
+        __syncthreads();
+        if (tile + n_split < n_tiles) {
+            load(tile + n_split);
+        }
+#pragma unroll
+        for (int nt = 0; nt < KV_WMMA_KEYS/16; ++nt) {
+            tile_acc acc;
+#pragma unroll
+            for (int et = 0; et < N_ET; ++et) {
+                tile_in b;
+                load_generic(b, (const half2 *) &kb[(16*nt)*KV_WMMA_PAD + 16*et], KV_WMMA_PAD/2);
+                mma(acc, a_hi[et], b);
+                mma(acc, a_lo[et], b);
+            }
+            // a lane holds every head of its tokens for one key
+            float sc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            uint32_t mine = 0;
+            int col = 0;
+#pragma unroll
+            for (int l = 0; l < tile_acc::ne; ++l) {
+                const int t = acc.get_i(l) / KV_N_HEAD;
+                sc[t] += fmaxf(acc.x[l], 0.0f)*s_w[4*wave + t][acc.get_i(l) % KV_N_HEAD];
+                mine |= 1u << t;
+                col = acc.get_j(l);
+            }
+            const int64_t cell = key0 + 16*nt + col;
+            const int32_t p = pos[cell];
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                const int tb = 4*wave + t;
+                if (((mine >> t) & 1) && s_tok[tb][0] >= 0) {
+                    const uint32_t * b = bits + s_tok[tb][1]*(n_kv/32);
+                    const bool visible = ((b[cell/32] >> (cell%32)) & 1) && p <= s_tok[tb][0];
+                    scores[(int64_t) (tok0 + tb)*n_kv + cell] = visible ? sc[t] : -INFINITY;
+                }
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(q, keys, w, pos, bits, toks, scores, n_kv, n_tokens, n_split);
+    NO_DEVICE_CODE;
+#endif // defined(AMD_WMMA_AVAILABLE) && defined(RDNA4)
+}
+
 // keys that sort like the floats
 static __device__ __forceinline__ uint32_t kv_order(const float x) {
     const uint32_t bits = __float_as_uint(x);
@@ -666,6 +801,9 @@ void ggml_cuda_kv_select(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     kv_cand * cand   = (kv_cand *) ((char *) scores    + kv_select_pad(chunk*n_kv*sizeof(float)));
     int32_t * cells  = (int32_t *) ((char *) cand      + kv_select_pad(chunk*sizeof(kv_cand)));
 
+    const int  cc   = ggml_cuda_info().devices[ctx.device].cc;
+    const int  nsm  = ggml_cuda_info().devices[ctx.device].nsm;
+    const bool wmma = ctx.gemm && GGML_CUDA_CC_IS_RDNA4(cc); // gemm
     const int n_blocks = (int) std::min<int64_t>((n_kv + 1023)/1024, 64);
     const int n_cols   = (int) ((n_kv + n_blocks*KV_BLOCK_SIZE - 1)/(n_blocks*KV_BLOCK_SIZE)*KV_BLOCK_SIZE);
 
@@ -688,6 +826,11 @@ void ggml_cuda_kv_select(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         } else if (n == 2) {
             kv_score_walk_kernel<2><<<n_walk, KV_SCORE_KEYS, 0, stream>>>(
                 qd, (const half *) keys->data, wd, pos, bits, td, scores, n_kv, n);
+        } else if (wmma && n >= 16) {
+            const int n_tok   = (n + KV_WMMA_TOKENS - 1)/KV_WMMA_TOKENS;
+            const int n_split = (int) std::clamp<int64_t>(4*nsm/n_tok, 1, n_kv/KV_WMMA_KEYS);
+            kv_score_wmma_kernel<<<dim3(n_split, n_tok), dim3(32, 8), 0, stream>>>(
+                qd, (const half *) keys->data, wd, pos, bits, td, scores, n_kv, n, n_split);
         } else {
             kv_score_kernel<8, 256><<<dim3(num_blocks, (n + 7)/8), 256, 0, stream>>>(
                 qd, (const half *) keys->data, wd, pos, bits, td, scores, n_kv, n);
