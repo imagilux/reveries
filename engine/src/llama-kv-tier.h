@@ -2,6 +2,7 @@
 
 #include "ggml.h"
 #include "ggml-backend.h"
+#include "ggml-cpp.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -28,7 +29,7 @@ public:
     uint32_t get_n_slots() const { return n_slots; }
     size_t   get_host_size() const { return host_size; }
     ggml_backend_buffer_type_t get_buft() const { return buft; }
-    ggml_backend_buffer_t      get_buffer() const { return buf; }
+    ggml_backend_buffer_t      get_buffer() const { return buf.get(); }
     const std::string & get_dir() const { return dir; }
 
     // layer ikv: K of the slots then V, map cell -> slot
@@ -125,9 +126,9 @@ private:
     std::vector<layer> layers;
     std::map<const ggml_tensor *, uint32_t> of_trigger;
 
-    ggml_context * ctx = nullptr;
-    ggml_backend_buffer_t buf     = nullptr; // pinned: slots, maps, staging
-    ggml_backend_buffer_t buf_cpu = nullptr; // triggers
+    ggml_context_ptr ctx;
+    ggml_backend_buffer_ptr buf;     // pinned: slots, maps, staging, raw, raw_w
+    ggml_backend_buffer_ptr buf_cpu; // triggers
     size_t    host_size = 0;
     uint8_t * staging   = nullptr; // K, then V
     int64_t   n_staging = 0;       // rows
@@ -135,10 +136,13 @@ private:
     uint8_t * raw   = nullptr; // 2*n_staging rows
     uint8_t * raw_w = nullptr; // of the writer
 
-    int  fd     = -1;
+    struct file_handle {
+        int fd = -1;
+        ~file_handle();
+    };
+    file_handle file;
     bool direct = false;
     uint32_t pass = 1;
-    uint32_t n_used_last = 0;
     uint32_t n_since_reload = 0;
 
     // new cells of the last pass, to the file after next sync

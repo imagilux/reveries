@@ -17,9 +17,16 @@ RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
         -DGGML_HIP=ON -DAMDGPU_TARGETS="${GPU_TARGETS}" -DGGML_OPENMP=OFF \
         -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_UI=ON -DLLAMA_USE_PREBUILT_UI=OFF \
         -DLLAMA_BUILD_NUMBER="${LLAMA_CPP}" -DLLAMA_BUILD_COMMIT=reveries \
-    && cmake --build build -j"${JOBS:-$(nproc)}" --target llama-server \
+    && cmake --build build -j"${JOBS:-$(nproc)}" --target llama-server llama-perplexity \
     && test -f build/ui/apps/chat/dist/index.html \
-    && mkdir /app && cp -a build/bin/llama-server build/bin/*.so* /app/
+    && mkdir /app && cp -a build/bin/llama-server build/bin/llama-perplexity build/bin/*.so* /app/
+
+FROM build AS test
+ARG JOBS
+RUN cmake -S . -B build -DLLAMA_BUILD_TESTS=ON \
+    && cmake --build build -j"${JOBS:-$(nproc)}" --target test-io-engine test-kv-tier test-kv-paging test-draft-vocab test-draft-control \
+        test-gpu-options test-moe-cache-ops test-backend-sched test-llama-archs test-backend-ops
+CMD ["sh", "tests/test-reveries.sh"]
 
 FROM ${ROCM_IMAGE}
 COPY --from=build /app /app

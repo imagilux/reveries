@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <cstring>
 #include <map>
+#include <numeric>
 #include <sstream>
 #include <stdexcept>
 
@@ -23,6 +24,7 @@
 #include <fcntl.h>
 #include <linux/magic.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/statfs.h>
 #include <unistd.h>
 #endif
@@ -93,6 +95,9 @@ static const char * switch_str(common_io_switch s) {
     return s == COMMON_IO_ON ? "on" : s == COMMON_IO_OFF ? "off" : "auto";
 }
 
+// longer copies bring little more, and dearer passes
+static const int32_t IO_DRAFT_COPY = 11;
+
 static const io_option io_options[] = {
     {
         "kv-paging", "auto|on|off",
@@ -116,7 +121,7 @@ static const io_option io_options[] = {
     },
     {
         "kv-ram", "auto|all|SIZE",
-        "RAM for the entries of the KV cache with kv-paging, e.g. 4G. the others are in a file on the drive (kv-dir), long chats write slower. auto: all, or what fits if a given --ctx-size does not",
+        "RAM for the entries of the KV cache with kv-paging, e.g. 4G. the others are in a file on the drive (kv-dir), long chats write slower. at least the entries of one step stay in RAM (what its tokens pick, and two batches): a smaller SIZE is raised to that with a warning. auto: all, or what fits if a given --ctx-size does not",
         [](common_params_io_engine & io, const std::string & v) {
             const std::string l = lower(v);
             const int64_t size = l == "auto" ? -1 : l == "all" ? 0 : parse_size(v);
@@ -137,10 +142,14 @@ static const io_option io_options[] = {
         [](const common_params_io_engine & io) { return io.kv_dir; },
     },
     {
-        "prefetch-token", "auto|on|off",
-        "while writing, the missing experts are copied while the GPU computes the attention. for models that choose their experts before it",
-        [](common_params_io_engine & io, const std::string & v) { return parse_switch(io.prefetch_token, v); },
-        [](const common_params_io_engine & io) { return std::string(switch_str(io.prefetch_token)); },
+        "prefetch-token", "auto|on|off|copy",
+        "while writing, the missing experts are copied while the GPU computes the attention. for models that choose their experts before it. "
+        "the GPU writes its choice to the RAM without ending its graph, copy: as before, with a copy between two graphs",
+        [](common_params_io_engine & io, const std::string & v) {
+            io.prefetch_copy = lower(v) == "copy";
+            return parse_switch(io.prefetch_token, io.prefetch_copy ? "auto" : v);
+        },
+        [](const common_params_io_engine & io) { return std::string(io.prefetch_copy ? "copy" : switch_str(io.prefetch_token)); },
     },
     {
         "prefetch-prompt", "auto|on|off",
@@ -187,24 +196,31 @@ static const io_option io_options[] = {
         [](const common_params_io_engine & io) { return io.expert_heat; },
     },
     {
-        "cache-routing", "off|N%",
-        "while writing, an expert in the GPU cache is chosen over others that score up to N% higher. faster with a small cache, but the answers change (default: off)",
+        "cache-routing", "off|N%|auto:N%",
+        "while writing, an expert in the GPU cache is chosen over others that score up to N% higher. faster with a small cache, but the answers change (default: off). auto:N%: the trial after loading may use up to N%, if that is clearly faster",
         [](common_params_io_engine & io, const std::string & v) {
-            const std::string l = lower(v);
+            std::string l = lower(v);
             if (l == "off" || l == "0" || l == "0%") {
-                io.cache_routing = 0.0f;
+                io.cache_routing     = 0.0f;
+                io.cache_routing_max = 0.0f;
                 return true;
+            }
+            const bool may = l.rfind("auto:", 0) == 0;
+            if (may) {
+                l = l.substr(5);
             }
             char * end = nullptr;
             const double n = std::strtod(l.c_str(), &end);
             if (l.empty() || !std::isdigit((unsigned char) l[0]) || (*end != '\0' && strcmp(end, "%") != 0) || !(n > 0.0 && n <= 100.0)) {
                 return false;
             }
-            io.cache_routing = (float) (n/100.0);
+            io.cache_routing     = may ? 0.0f : (float) (n/100.0);
+            io.cache_routing_max = may ? (float) (n/100.0) : 0.0f;
             return true;
         },
         [](const common_params_io_engine & io) {
-            return io.cache_routing <= 0.0f ? std::string("off") : string_format("%g%%", 100.0*io.cache_routing);
+            return io.cache_routing_max > 0.0f ? string_format("auto:%g%%", 100.0*io.cache_routing_max) :
+                io.cache_routing <= 0.0f ? std::string("off") : string_format("%g%%", 100.0*io.cache_routing);
         },
     },
     {
@@ -255,7 +271,7 @@ static const io_option io_options[] = {
     },
     {
         "cpu-share", "auto|on|off",
-        "the CPU computes the experts that the GPU cache misses, instead of copying them over a slow link: faster writing, but prompts are then read by the CPU too. auto: on below 12 GB/s from RAM to the GPU, measured at the start (--moe-cache-cpu-share sets a share by hand)",
+        "while writing, the CPU computes the experts that the GPU cache misses, instead of copying them over a slow link. Short prompts leave all their experts to the CPU, up to the number of tokens that a trial after loading finds (at most 512), longer ones copy them (prefetch-prompt). auto: on below 12 GB/s from RAM to the GPU, measured at the start (--moe-cache-cpu-share sets a share by hand)",
         [](common_params_io_engine & io, const std::string & v) { return parse_switch(io.cpu_share, v); },
         [](const common_params_io_engine & io) { return std::string(switch_str(io.cpu_share)); },
     },
@@ -265,6 +281,45 @@ static const io_option io_options[] = {
         "and the soft clamp and squared ReLU of the experts into one pass, in prompts into the quantization of the next product. The numbers stay the same. auto: on",
         [](common_params_io_engine & io, const std::string & v) { return parse_switch(io.fuse, v); },
         [](const common_params_io_engine & io) { return std::string(switch_str(io.fuse)); },
+    },
+    {
+        "draft-vocab", "auto|on|off",
+        "the draft head scores only the likely tokens: the first quarter of the vocabulary (at most 65536) and the last 8192 others of the chats, or all of them while the model "
+        "often chooses another one. the model checks every draft, so the answers stay the same. auto: on from 65536 tokens",
+        [](common_params_io_engine & io, const std::string & v) { return parse_switch(io.draft_vocab, v); },
+        [](const common_params_io_engine & io) { return std::string(switch_str(io.draft_vocab)); },
+    },
+    {
+        "draft-pass", "auto|on|off",
+        "the draft head adds the tokens that the model has checked and makes the next draft in one pass, not in two. the drafts stay the same. auto: on where the draft head allows it",
+        [](common_params_io_engine & io, const std::string & v) { return parse_switch(io.draft_pass, v); },
+        [](const common_params_io_engine & io) { return std::string(switch_str(io.draft_pass)); },
+    },
+    {
+        "draft-depth", "auto|on|off",
+        "the draft head drafts only the tokens that are worth the time to check them, by its own probabilities and the times of this PC, up to --spec-draft-n-max. off: always that many. "
+        "auto: on",
+        [](common_params_io_engine & io, const std::string & v) { return parse_switch(io.draft_depth, v); },
+        [](const common_params_io_engine & io) { return std::string(switch_str(io.draft_depth)); },
+    },
+    {
+        "draft-copy", "auto|on|off|N",
+        "a draft goes on with what followed the same words earlier in the chat, where that is worth the time, also without a draft head. N: at most so many tokens, up to 30. "
+        "the model checks every draft, so the answers stay the same. auto: 11, fewer if taking tokens back needs much memory, "
+        "off if several chats could no longer share the start of their prompts",
+        [](common_params_io_engine & io, const std::string & v) {
+            common_io_switch s;
+            if (!v.empty() && v.size() <= 2 && std::all_of(v.begin(), v.end(), [](char c) { return c >= '0' && c <= '9'; }) && std::stoi(v) <= 30) {
+                io.draft_copy = std::stoi(v);
+                return true;
+            }
+            if (!parse_switch(s, v)) {
+                return false;
+            }
+            io.draft_copy = s == COMMON_IO_OFF ? 0 : s == COMMON_IO_ON ? IO_DRAFT_COPY : -1;
+            return true;
+        },
+        [](const common_params_io_engine & io) { return io.draft_copy < 0 ? "auto" : io.draft_copy == 0 ? "off" : std::to_string(io.draft_copy); },
     },
 };
 
@@ -396,6 +451,7 @@ llama_io_engine_params common_io_engine_to_llama(const common_params_io_engine &
     llama_io_engine_params res = llama_io_engine_reveries_params();
     res.kv_paging       = io.kv_paging       != COMMON_IO_OFF;
     res.prefetch_token  = io.prefetch_token  != COMMON_IO_OFF;
+    res.prefetch_copy   = io.prefetch_copy;
     res.prefetch_prompt = io.prefetch_prompt != COMMON_IO_OFF;
     res.lookup_device   = io.lookup_both ? 2 : io.lookup_gpu == COMMON_IO_ON ? 1 : 0;
     res.cache_routing   = io.cache_routing;
@@ -411,6 +467,7 @@ llama_io_engine_params common_io_engine_to_llama(const common_params_io_engine &
     res.gemm            = io.gemm != COMMON_IO_OFF;
     res.ram_lock        = io.ram_lock == COMMON_IO_ON;
     res.fuse            = io.fuse != COMMON_IO_OFF;
+    res.cpu_batch       = io.cpu_batch;
     return res;
 }
 
@@ -853,14 +910,22 @@ struct io_planner {
         }
         common_io_sizes t = s;
         common_io_need  n;
-        t.kv_share = std::max(share, 0.01); // the KV cache keeps at least what one step needs
+        constexpr double share_min = 1e-6; // the KV cache keeps at least what one step needs
+        t.kv_share = std::max(share, share_min);
         if (!look(t, n)) {
             return;
         }
+        // the maps and buffers of the file count too
+        for (int i = 0; i < 2 && asked > 0 && n.ram_context > asked && t.kv_share > share_min; i++) {
+            t.kv_share = std::max(t.kv_share - (double) (n.ram_context - asked + MiB)/all, share_min);
+            if (!look(t, n)) {
+                return;
+            }
+        }
         // without kv-ram only if all fits: map, staging take some
         const auto over = [&]() { return capped() ? n.ram_context - ram_cap(n) : ram_rest(n) + ram_reserve/2 - pc.ram; };
-        if ((asked == 0 || capped()) && over() > 0 && t.kv_share > 0.01) {
-            t.kv_share = std::max(t.kv_share - 1.5*(double) over()/all, 0.01);
+        if ((asked == 0 || capped()) && over() > 0 && t.kv_share > share_min) {
+            t.kv_share = std::max(t.kv_share - 1.5*(double) over()/all, share_min);
             if (!look(t, n)) {
                 return;
             }
@@ -870,8 +935,11 @@ struct io_planner {
         }
         s    = t;
         need = n;
+        if (asked > 0 && n.ram_context > asked) {
+            warn("kv-ram=" + size_str(asked) + " is too small, " + size_str(n.ram_context) + " is used: one step needs that much in RAM" + (s.n_ubatch > 512 ? " (less with a smaller --ubatch-size)" : ""));
+        }
         if (asked == 0) {
-            warn("the KV cache does not fit in the RAM: " + size_str((int64_t) (t.kv_share*all)) + " of it stays there, the rest goes to a file in " + dir + ", long chats write slower");
+            warn("the KV cache does not fit in the RAM: " + size_str(n.ram_context) + " of it stays there, the rest goes to a file in " + dir + ", long chats write slower");
         }
     }
 
@@ -1438,16 +1506,27 @@ bool io_skip_gpus(const io_meter & meter, common_params & params) {
 }
 
 // what the PC has free
-// GB/s of a copy from pinned RAM to the GPU, 0 if not measured
-static double io_link_gbps(ggml_backend_dev_t dev) {
+// free memory that stays free. the server counts the image
+// projector there, by the number of its GPU
+static int64_t io_margin(const common_params & params, ggml_backend_dev_t dev) {
+    const auto & margins = params.fit_params_target;
+    size_t i = 0;
+    while (i + 1 < margins.size() && i < ggml_backend_dev_count() && ggml_backend_dev_get(i) != dev) {
+        i++;
+    }
+    return (int64_t) margins[i];
+}
+
+// GB/s from pinned RAM to the GPU, empty if not possible
+static std::vector<double> io_link_samples(ggml_backend_dev_t dev) {
+    std::vector<double> res;
     ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(dev);
     if (host_buft == nullptr) {
-        return 0.0;
+        return res;
     }
     const size_t size = 64*MiB;
     ggml_backend_buffer_t host = ggml_backend_buft_alloc_buffer(host_buft, size);
     ggml_backend_buffer_t gpu  = host ? ggml_backend_buft_alloc_buffer(ggml_backend_dev_buffer_type(dev), size) : nullptr;
-    double best = 0.0;
     if (gpu != nullptr) {
         const ggml_init_params ip = { ggml_tensor_overhead(), nullptr, true };
         ggml_context * ctx = ggml_init(ip);
@@ -1455,11 +1534,11 @@ static double io_link_gbps(ggml_backend_dev_t dev) {
         if (ggml_backend_tensor_alloc(gpu, t, ggml_backend_buffer_get_base(gpu)) == GGML_STATUS_SUCCESS) {
             void * src = ggml_backend_buffer_get_base(host);
             memset(src, 1, size);
-            for (int i = 0; i < 4; i++) {
+            ggml_backend_tensor_set(t, src, 0, size); // the first one sets up
+            for (int i = 0; i < 9; i++) {
                 const int64_t t0 = ggml_time_us();
                 ggml_backend_tensor_set(t, src, 0, size);
-                const int64_t us = std::max<int64_t>(ggml_time_us() - t0, 1);
-                best = i == 0 ? 0.0 : std::max(best, (double) size/1e3/us); // the first one sets up
+                res.push_back((double) size/1e3/std::max<int64_t>(ggml_time_us() - t0, 1));
             }
         }
         ggml_free(ctx);
@@ -1468,7 +1547,7 @@ static double io_link_gbps(ggml_backend_dev_t dev) {
     if (host != nullptr) {
         ggml_backend_buffer_free(host);
     }
-    return best;
+    return res;
 }
 
 common_io_pc io_find_pc(const common_params & params, const io_meter & meter, const common_io_need * loaded) {
@@ -1480,7 +1559,7 @@ common_io_pc io_find_pc(const common_params & params, const io_meter & meter, co
         size_t free, total;
         ggml_backend_dev_memory(dev, &free, &total); // the GPU libraries are loaded now and have taken their part
         pc.gpus.push_back((int64_t) free + (loaded ? loaded->gpus[i].main : 0));
-        pc.margins.push_back((int64_t) params.fit_params_target[std::min(i, params.fit_params_target.size() - 1)]);
+        pc.margins.push_back(io_margin(params, dev));
         pc.gpu_shares_ram = pc.gpu_shares_ram || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU;
         // other backends pin about half of the RAM at most
         const std::string reg = ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev));
@@ -1494,9 +1573,18 @@ common_io_pc io_find_pc(const common_params & params, const io_meter & meter, co
         pc.gpu_lookup = pc.gpu_lookup && reg == "CUDA";
         auto * gemv = (bool (*)(ggml_backend_dev_t)) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_dev_gemv");
         pc.gemv = pc.gemv || (gemv != nullptr && gemv(dev));
-        const double gbps = loaded || pc.gpu_shares_ram ? 0.0 : io_link_gbps(dev);
+        const bool measured = !loaded && !pc.gpu_shares_ram;
+        const std::vector<double> samples = measured ? io_link_samples(dev) : std::vector<double>();
+        const double gbps = common_io_link_gbps(samples);
         if (gbps > 0.0) {
             pc.link_gbps = pc.link_gbps > 0.0 ? std::min(pc.link_gbps, gbps) : gbps;
+        }
+        if (measured) {
+            std::string text;
+            for (const double g : samples) {
+                text += string_format(" %.1f", g);
+            }
+            LOG_DBG("io-engine: plan: copies from RAM to %s, GB/s:%s\n", ggml_backend_dev_name(dev), samples.empty() ? " not measured, no memory for them" : text.c_str());
         }
         IO_INF("%s: %s, %s of %s free%s%s", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev), size_str((int64_t) free).c_str(), size_str((int64_t) total).c_str(),
             loaded ? " beside the model" : "", gbps > 0.0 ? string_format(", %.1f GB/s from RAM", gbps).c_str() : "");
@@ -1533,8 +1621,13 @@ bool io_drive_ok(const std::string & path) {
 // free bytes for a KV file in dir, -1 if not on a drive
 int64_t io_kv_drive(const std::string & dir, std::string & why) {
     struct statfs st;
-    if (statfs(dir.c_str(), &st) != 0) {
+    struct stat   info;
+    if (statfs(dir.c_str(), &st) != 0 || stat(dir.c_str(), &info) != 0) {
         why = dir + ": " + strerror(errno) + " (kv-dir)";
+        return -1;
+    }
+    if (!S_ISDIR(info.st_mode)) {
+        why = dir + " is not a folder (kv-dir)";
         return -1;
     }
     if (st.f_type == TMPFS_MAGIC || st.f_type == RAMFS_MAGIC) {
@@ -1560,6 +1653,41 @@ int64_t io_kv_drive(const std::string &, std::string & why) {
 
 } // namespace
 
+double common_io_link_gbps(std::vector<double> samples) {
+    if (samples.empty()) {
+        return 0.0;
+    }
+    const auto mid = samples.begin() + (samples.size() - 1)/2; // the lower one of two
+    std::nth_element(samples.begin(), mid, samples.end());
+    return *mid;
+}
+
+size_t common_io_engine_routing(const std::vector<double> & ms) {
+    const double best = ms.empty() ? 0.0 : *std::min_element(ms.begin(), ms.end());
+    for (size_t i = 1; i < ms.size() && best < 0.97*ms[0]; i++) {
+        // more changes the answers more, so not for a last 1%
+        if (ms[i] <= 1.01*best && ms[i] < 0.97*ms[0]) {
+            return i;
+        }
+    }
+    return 0;
+}
+
+uint32_t common_io_engine_cpu_batch(uint32_t n, double cpu_ms, double copy_ms, uint32_t n_max) {
+    if (n == 0 || cpu_ms <= 0.0 || copy_ms <= 0.0) {
+        return 0;
+    }
+    // more tokens share more of the copied experts: the copies
+    // grow with about the root, the CPU's work with the tokens
+    const double same = n*std::pow(copy_ms/cpu_ms, 2.0);
+    // in large steps, so that every start chooses the same
+    uint32_t res = 0;
+    for (uint32_t i = 64; i <= n_max && same >= 0.7*i; i *= 2) {
+        res = i;
+    }
+    return res;
+}
+
 float common_io_engine_cpu_share(const common_params_io_engine & io, const common_io_pc & pc, std::string & why) {
     // below this, the CPU computing from RAM writes faster than
     // copies (RX 6600, 6.7 GB/s: 17.8 against 10.3 tok/s)
@@ -1579,6 +1707,66 @@ float common_io_engine_cpu_share(const common_params_io_engine & io, const commo
     }
     why = pc.link_gbps > 0.0 ? string_format("%s (%.1f GB/s)", slow ? "the link to the GPU is slow" : "switched on", pc.link_gbps) : "switched on";
     return 1.0f;
+}
+
+int32_t common_io_engine_draft_copy(int32_t wish, int64_t bytes_per_token, int64_t memory) {
+    if (wish >= 0) {
+        return wish;
+    }
+    const int64_t n = bytes_per_token > 0 ? memory/50/bytes_per_token : IO_DRAFT_COPY;
+    return n < 3 ? 0 : (int32_t) std::min<int64_t>(n, IO_DRAFT_COPY); // fewer bring little
+}
+
+// the drafts of this model, before the other sizes
+static void io_plan_drafts(common_params & params, io_meter & meter, const common_io_need & first_need, const common_io_sizes & first) {
+    auto & io   = params.io_engine;
+    auto & spec = params.speculative;
+    io.draft_vocab = io.draft_vocab != COMMON_IO_OFF ? COMMON_IO_ON : COMMON_IO_OFF;
+    io.draft_pass  = io.draft_pass  != COMMON_IO_OFF ? COMMON_IO_ON : COMMON_IO_OFF;
+    io.draft_depth = io.draft_depth != COMMON_IO_OFF && !spec.has_synth() ? COMMON_IO_ON : COMMON_IO_OFF;
+    spec.draft.part_vocab = io.draft_vocab == COMMON_IO_ON;
+    spec.draft.one_pass   = io.draft_pass  == COMMON_IO_ON;
+    spec.draft.choose     = io.draft_depth == COMMON_IO_ON;
+
+    // other drafters choose their own tokens
+    const bool can = !spec.has_synth() && std::all_of(spec.types.begin(), spec.types.end(), [](auto t) {
+        return t == COMMON_SPECULATIVE_TYPE_NONE || t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
+    });
+    if (!can || io.draft_copy == 0) {
+        io.draft_copy = 0;
+        return;
+    }
+    int64_t bytes = 0, bytes_ram = 0;
+    const llama_model * model = meter.loaded[first.experts_ram].main.get();
+    const int64_t n_before = spec.need_n_rs_seq();
+    if (io.draft_copy < 0 && n_before == 0 && llama_model_is_hybrid(model) && params.n_parallel > 1 && params.kv_unified && !params.ctx_shift && params.n_cache_reuse == 0) {
+        io.draft_copy     = 0;
+        io.why_draft_copy = "chats that start together could not share their prompt";
+        return;
+    }
+    if (io.draft_copy < 0 && n_before < IO_DRAFT_COPY && (llama_model_is_recurrent(model) || llama_model_is_hybrid(model))) {
+        // these models keep something for each token to take back
+        common_io_need need;
+        spec.draft.n_copy = IO_DRAFT_COPY;
+        if (meter.measure(first, need)) {
+            for (size_t i = 0; i < need.gpus.size(); i++) {
+                bytes += need.gpus[i].context - first_need.gpus[i].context;
+            }
+            bytes     /= IO_DRAFT_COPY - n_before;
+            bytes_ram  = (need.ram_context - first_need.ram_context)/(IO_DRAFT_COPY - n_before);
+        }
+    }
+    int64_t gpu = 0;
+    for (ggml_backend_dev_t dev : meter.devs) {
+        size_t free = 0, total = 0;
+        ggml_backend_dev_memory(dev, &free, &total);
+        gpu += (int64_t) total;
+    }
+    const int32_t wish = io.draft_copy;
+    io.draft_copy = std::min(common_io_engine_draft_copy(wish, bytes, gpu), common_io_engine_draft_copy(wish, bytes_ram, (int64_t) llama_get_memory_available()));
+    if (io.draft_copy == 0) {
+        io.why_draft_copy = "this model keeps too much for each token that it takes back";
+    }
 }
 
 struct common_io_engine_state {
@@ -1683,6 +1871,20 @@ void common_io_engine_plan(common_params & params) {
     io.gemm = io.gemm != COMMON_IO_OFF && pc.gemv ? COMMON_IO_ON : COMMON_IO_OFF;
     io.fuse = io.fuse != COMMON_IO_OFF ? COMMON_IO_ON : COMMON_IO_OFF;
 
+    // the chats share the copied tokens, each needs its scores
+    const int32_t n_outputs = params.n_outputs_max, n_outputs_per_seq = params.n_outputs_max_per_seq;
+    const auto set_copy = [&](int32_t n) {
+        n = std::min(n, std::max(0, params.n_batch - params.n_parallel)); // a batch holds them
+        io.draft_copy = params.speculative.draft.n_copy = n;
+        if (n_outputs > 0) {
+            params.n_outputs_max         = std::max(n_outputs, std::min(params.n_batch, params.n_parallel + n));
+            params.n_outputs_max_per_seq = std::max(n_outputs_per_seq, 1 + n);
+        }
+    };
+    const bool copy_auto = io.draft_copy < 0;
+    io_plan_drafts(params, meter, need, first);
+    set_copy(io.draft_copy);
+
     // cpu-share: a share given by hand stays
     if (keep.cpu_share) {
         io.why_cpu_share = "given by hand (--moe-cache-cpu-share)";
@@ -1695,8 +1897,25 @@ void common_io_engine_plan(common_params & params) {
         }
         io.cpu_share = params.moe_cache_cpu_share > 0.0f ? COMMON_IO_ON : COMMON_IO_OFF;
     }
+    // the most that the trial can choose, with its memory
+    io.cpu_batch = params.moe_cache_cpu_share > 0.0f ? 512 : 0;
 
-    const common_io_plan plan = common_io_engine_decide(wish, pc, facts, [&](const common_io_sizes & s, common_io_need & n) { return meter.measure(s, n); });
+    const auto decide = [&]() {
+        return common_io_engine_decide(wish, pc, facts, [&](const common_io_sizes & s, common_io_need & n) { return meter.measure(s, n); });
+    };
+    common_io_plan plan = decide();
+    if (copy_auto && io.draft_copy > 0 && wish.n_ubatch == 0 && plan.idle.empty() && plan.sizes.n_ubatch < 4096) {
+        // larger batches help every prompt, copies only some texts
+        const int32_t n_copy = io.draft_copy;
+        set_copy(0);
+        common_io_plan other = decide();
+        if (other.idle.empty() && other.sizes.n_ubatch > plan.sizes.n_ubatch && other.sizes.n_ctx >= plan.sizes.n_ctx) {
+            plan = std::move(other);
+            io.why_draft_copy = string_format("its GPU memory allows batches of %u tokens", plan.sizes.n_ubatch);
+        } else {
+            set_copy(n_copy);
+        }
+    }
 
     // Linux moves pages that the GPU reads: each stops it
     if (const int64_t in_ram = !plan.sizes.mapped ? plan.need.experts : plan.sizes.expert_ram; plan.idle.empty() && pc.ram > 0 && in_ram > 0 && 4*in_ram >= pc.ram) {
@@ -1790,8 +2009,8 @@ bool common_io_engine_retry_context(common_params & params, llama_context_params
             common_io_pc pc = io_find_pc(st.params, meter, &need);
             pc.ram      = st.pc.ram; // the experts are in there by now
             pc.drive    = st.pc.drive;
-            pc.kv_drive = st.pc.kv_drive;
-            pc.kv_why   = st.pc.kv_why;
+            pc.kv_drive = io.n_retry == 1 ? st.pc.kv_drive : -1; // it can be the file
+            pc.kv_why   = io.n_retry == 1 ? st.pc.kv_why   : "the context could not be created with it";
             const common_io_plan plan = common_io_engine_decide(st.wish, pc, st.model, [&](const common_io_sizes & s, common_io_need & n) { return meter.measure(s, n); });
             if (plan.idle.empty()) {
                 const int64_t expert_ram = io.expert_ram;
@@ -1847,16 +2066,16 @@ void common_io_engine_report(const common_params & params, const llama_context *
     const std::string gemv = io.gemv != COMMON_IO_OFF ? "decode kernels tuned for the GPU" : io.why_gemv.empty() ? "off" : "off: " + io.why_gemv;
     const std::string gemm = io.gemm != COMMON_IO_OFF ? "prompt kernels tuned for the GPU" : io.why_gemm.empty() ? "off" : "off: " + io.why_gemm;
     const char * fuse = io.fuse == COMMON_IO_OFF ? "off: switched off" : "products with a bias and softplus also for two tokens, the expert activations";
-    const std::string share = params.moe_cache_cpu_share > 0.0f ?
-        string_format("%.2f, %s: the CPU computes the missing experts, and reads prompts too (cpu-share=off reads them faster)",
-            (double) params.moe_cache_cpu_share, io.why_cpu_share.c_str()) :
-        "off: " + io.why_cpu_share;
+    auto share_str = [&](bool prompts) {
+        return params.moe_cache_cpu_share > 0.0f ? string_format("%.2f, %s: the CPU computes the missing experts%s", (double) params.moe_cache_cpu_share,
+            io.why_cpu_share.c_str(), prompts ? " while writing and in short prompts, long ones copy them" : ", and reads prompts too") : "off: " + io.why_cpu_share;
+    };
     if (!io.idle.empty()) {
         IO_INF("reveries has nothing to move: %s", io.idle.c_str());
         IO_INF("  %-16s %s", "gemv", gemv.c_str());
         IO_INF("  %-16s %s", "gemm", gemm.c_str());
         IO_INF("  %-16s %s", "fuse", fuse);
-        IO_INF("  %-16s %s", "cpu-share", share.c_str());
+        IO_INF("  %-16s %s", "cpu-share", share_str(false).c_str());
         return;
     }
     const llama_io_engine_info info = llama_get_io_engine_info(ctx);
@@ -1918,6 +2137,9 @@ void common_io_engine_report(const common_params & params, const llama_context *
     if (info.n_layer_guess > 0) {
         early += string_format("%s%d layers guess them there", early.empty() ? "" : ", ", info.n_layer_guess);
     }
+    if (info.n_layer_known > 0) {
+        early += info.prefetch_post ? ", the CPU gets them from within the graph" : ", the CPU gets them between two graphs";
+    }
     line("prefetch-token",  info.prefetch_token,  early, io.why_prefetch_token, info.why_prefetch_token, io.must_prefetch_token);
     line("prefetch-prompt", info.prefetch_prompt, string_format("%s at a time, batches of %u tokens", io.one_tensor ? "one expert tensor" : io.two_layers ? "two layers" : "one layer", llama_n_ubatch(ctx)), io.why_prefetch_prompt, info.why_prefetch_prompt, io.must_prefetch_prompt);
     const std::string kv_file = info.kv_slots > 0 ? string_format(", %u of %u entries per layer, the others in a file in %s", info.kv_slots, info.kv_rows, info.kv_dir.c_str()) : "";
@@ -1926,9 +2148,14 @@ void common_io_engine_report(const common_params & params, const llama_context *
     IO_INF("  %-16s %s", "gemv", gemv.c_str());
     IO_INF("  %-16s %s", "gemm", gemm.c_str());
     IO_INF("  %-16s %s", "fuse", fuse);
-    IO_INF("  %-16s %s", "cpu-share", share.c_str());
+    IO_INF("  %-16s %s", "cpu-share", share_str(info.prefetch_prompt).c_str());
+    if (!io.why_draft_copy.empty()) {
+        IO_INF("  %-16s off: %s", "draft-copy", io.why_draft_copy.c_str());
+    }
     if (io.cache_routing > 0.0f) {
         IO_WRN("  %-16s %g%%: the answers are not those of the model", "cache-routing", 100.0*io.cache_routing);
+    } else if (io.cache_routing_max > 0.0f) {
+        IO_INF("  %-16s off, the trial after loading tries up to %g%%", "cache-routing", 100.0*io.cache_routing_max);
     }
     IO_INF("same as: --io-engine %s --ctx-size %u --batch-size %u --ubatch-size %u --moe-cache-mib %zu --load-mode %s --cache-ram %d", common_io_engine_str(io).c_str(),
         llama_n_ctx(ctx), llama_n_batch(ctx), llama_n_ubatch(ctx), params.moe_cache_size/MiB, llama_load_mode_name(params.load_mode), params.cache_ram_mib);
@@ -1944,11 +2171,154 @@ static const char * tune_text =
     "them how the great lens turned, how the oil was kept clean, and how a ship could find its way by counting the flashes. "
     "Years later, when the light was made automatic, he kept climbing the stairs, because the sea still needed someone to watch it.";
 
-void common_io_engine_tune(common_params & params, llama_context * ctx) {
+// other topics need other experts
+static const char * tune_topics[] = {
+    ("\n\n```cpp\nstatic size_t lower_bound(const std::vector<int> & v, int x) {\n    size_t lo = 0, hi = v.size();\n    while (lo < hi) {\n"
+    "        const size_t mid = (lo + hi)/2;\n        if (v[mid] < x) { lo = mid + 1; } else { hi = mid; }\n    }\n    return lo;\n}\n```\n"),
+    "\n\nLe march\u00e9 ouvre \u00e0 sept heures. Les marchands d\u00e9chargent les pommes et les poireaux, et la place se remplit peu \u00e0 peu de voix et d'odeurs.\n",
+    "\n\n| Planet | Radius (km) | Moons |\n| --- | --- | --- |\n| Mars | 3390 | 2 |\n\nThe mass follows from the orbit of a moon: $M = 4\\pi^2 a^3 / (G T^2)$.\n",
+};
+
+// tries cache-routing, only if the user allowed it
+static void io_tune_routing(common_params & params, llama_context * ctx) {
     auto & io = params.io_engine;
-    if (!io.reveries || !io.idle.empty() || ctx == nullptr) {
+    if (io.cache_routing_max <= 0.0f) {
         return;
     }
+    std::vector<llama_token> tokens = common_tokenize(ctx, tune_text, true, false);
+    tokens.resize(std::min<size_t>(tokens.size(), 48));
+    for (const char * text : tune_topics) {
+        const auto more = common_tokenize(ctx, text, false, false);
+        tokens.insert(tokens.end(), more.begin(), more.end());
+    }
+
+    std::string skip;
+    if (!io.tune || !params.warmup) {
+        skip = !io.tune ? "tune=off" : "--no-warmup";
+    } else if (llama_model_has_encoder(llama_get_model(ctx)) || tokens.size() < 32 || llama_n_ctx(ctx) < tokens.size()) {
+        skip = "not possible with this model";
+    }
+    const int64_t t_start = ggml_time_us();
+    llama_memory_t mem = llama_get_memory(ctx);
+
+    // reads the texts token by token: ms per token
+    auto run = [&](float value) {
+        std::vector<double> ms;
+        llama_set_io_engine_cache_routing(ctx, value);
+        llama_memory_clear(mem, true);
+        common_batch batch(ctx);
+        for (size_t i = 0; i < tokens.size(); i++) {
+            batch.clear();
+            batch.add(tokens[i], i, 0, true);
+            const int64_t t0 = ggml_time_us();
+            if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                skip = "a decode failed";
+                return 0.0;
+            }
+            llama_synchronize(ctx);
+            ms.push_back((ggml_time_us() - t0)/1000.0);
+        }
+        // a pause of the PC is no missing expert
+        std::vector<double> sorted = ms;
+        std::sort(sorted.begin(), sorted.end());
+        double sum = 0.0;
+        for (const double x : ms) {
+            sum += std::min(x, 3*sorted[sorted.size()/2]);
+        }
+        return sum/ms.size();
+    };
+
+    std::vector<float>  values = { 0.0f, io.cache_routing_max/2, io.cache_routing_max };
+    std::vector<double> sums(values.size(), 0.0);
+    if (skip.empty()) {
+        // slow PCs try fewer values
+        const double s = run(0.0f)*tokens.size()/1000.0;
+        if (s*values.size() > 40.0) {
+            values = { 0.0f, io.cache_routing_max };
+        }
+        if (s*values.size() > 40.0) {
+            skip = "it takes too long";
+        }
+        sums.resize(values.size());
+        for (size_t v = 0; v < values.size() && skip.empty(); v++) {
+            sums[v] = run(values[v]);
+        }
+        llama_memory_clear(mem, true);
+        llama_synchronize(ctx);
+        llama_perf_context_reset(ctx);
+    }
+    const size_t use = skip.empty() ? common_io_engine_routing(sums) : 0;
+    io.cache_routing = values[use];
+    llama_set_io_engine_cache_routing(ctx, io.cache_routing);
+    if (!skip.empty()) {
+        IO_INF("no trial of cache-routing (%s), it stays off", skip.c_str());
+        return;
+    }
+    std::string list;
+    for (size_t v = 0; v < values.size(); v++) {
+        list += v == 0 ? string_format("off %.2f", sums[v]) : string_format(", %g%% %.2f", 100.0*values[v], sums[v]);
+    }
+    IO_INF("tried cache-routing for %.1f s with %zu tokens, ms per token: %s", (ggml_time_us() - t_start)/1e6, tokens.size(), list.c_str());
+    if (use > 0) {
+        IO_WRN("uses cache-routing=%g%%: %.0f%% faster, but the answers are not those of the model", 100.0*values[use], 100.0*(sums[0]/sums[use] - 1.0));
+    } else {
+        IO_INF("%s", "cache-routing stays off: it is not clearly faster");
+    }
+}
+
+// cpu-share: which batches leave their experts to the CPU
+static void io_tune_cpu_batch(common_params & params, llama_context * ctx) {
+    auto & io = params.io_engine;
+    if (io.cpu_batch == 0) {
+        return;
+    }
+    const uint32_t n = 128;
+    const std::vector<llama_token> tokens = common_tokenize(ctx, tune_text, true, false);
+    std::string skip;
+    if (!io.tune || !params.warmup) {
+        skip = !io.tune ? "tune=off" : "--no-warmup";
+    } else if (llama_model_has_encoder(llama_get_model(ctx)) || tokens.empty() || llama_n_ctx(ctx) < n || llama_n_ubatch(ctx) < n) {
+        skip = "not possible with this model";
+    }
+    const int64_t t_start = ggml_time_us();
+    llama_memory_t mem = llama_get_memory(ctx);
+    // ms of a batch that starts a chat
+    auto run = [&](uint32_t n_tokens, uint32_t cpu_batch) {
+        llama_set_io_engine_cpu_batch(ctx, cpu_batch);
+        llama_memory_clear(mem, true);
+        common_batch batch(ctx);
+        for (uint32_t i = 0; i < n_tokens; i++) {
+            batch.add(tokens[i % tokens.size()], i, 0, i == n_tokens - 1);
+        }
+        llama_synchronize(ctx);
+        const int64_t t0 = ggml_time_us();
+        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+            skip = "a decode failed";
+        }
+        llama_synchronize(ctx);
+        return (ggml_time_us() - t0)/1000.0;
+    };
+    double cpu_ms = 0.0, copy_ms = 0.0;
+    if (skip.empty()) {
+        run(n/2, n);
+        cpu_ms  = run(n, n);
+        copy_ms = run(n, 0);
+        llama_memory_clear(mem, true);
+        llama_synchronize(ctx);
+        llama_perf_context_reset(ctx);
+    }
+    if (skip.empty()) {
+        io.cpu_batch = common_io_engine_cpu_batch(n, cpu_ms, copy_ms, io.cpu_batch);
+        IO_INF("tried %u tokens for %.1f s: %.0f ms with the experts on the CPU, %.0f ms with copies. %s", n, (ggml_time_us() - t_start)/1e6, cpu_ms, copy_ms,
+            io.cpu_batch > 0 ? string_format("prompts of up to %u tokens use the CPU", io.cpu_batch).c_str() : "prompts copy the experts");
+    } else {
+        IO_INF("no trial of the batch sizes for the CPU (%s), up to %u tokens use it", skip.c_str(), io.cpu_batch);
+    }
+    llama_set_io_engine_cpu_batch(ctx, io.cpu_batch);
+}
+
+static void io_tune_lookup(common_params & params, llama_context * ctx) {
+    auto & io = params.io_engine;
     const llama_model * model = llama_get_model(ctx);
     bool gpu_first = io.lookup_both && llama_model_n_devices(model) > 0;
     for (int i = 0; i < llama_model_n_devices(model) && gpu_first; i++) {
@@ -2141,3 +2511,12 @@ void common_io_engine_tune(common_params & params, llama_context * ctx) {
     }
     io.prefetch_token = choices[best].token ? COMMON_IO_ON : COMMON_IO_OFF;
 }
+
+void common_io_engine_tune(common_params & params, llama_context * ctx) {
+    if (params.io_engine.reveries && params.io_engine.idle.empty() && ctx != nullptr) {
+        io_tune_lookup(params, ctx);
+        io_tune_cpu_batch(params, ctx);
+        io_tune_routing(params, ctx);
+    }
+}
+

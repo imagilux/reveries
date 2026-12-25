@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <numeric>
 #include <random>
 #include <vector>
 
@@ -308,6 +309,104 @@ static void run(ggml_backend_t backend, const params & p) {
     // the kernels sum in half precision
     check(diff/sum_a < 1e-4 && err_b/sum < 1e-4, "attention differs", name);
     printf("%s: NMSE regular %.1e, paged %.1e, between them %.1e\n", name.c_str(), err_a/sum, err_b/sum, diff/sum_a);
+}
+
+// every pick has to find its row in the pool
+// a token gets the same cells and numbers alone as beside
+// up to 15 others
+static void run_beside(ggml_backend_t backend, int64_t n_kv) {
+    const int64_t n_embd = 256, n_head = 16, dim = 128, heads = 4;
+    const int64_t n_top = std::min<int64_t>(2048, n_kv);
+    std::mt19937 rng((uint32_t) n_kv);
+    std::normal_distribution<float> normal;
+    const auto numbers = [&](int64_t n) {
+        std::vector<float> res(n);
+        std::generate(res.begin(), res.end(), [&]() { return normal(rng); });
+        return res;
+    };
+    const auto halves = [&](int64_t n) {
+        const std::vector<float> f = numbers(n);
+        std::vector<ggml_fp16_t> res(n);
+        ggml_fp32_to_fp16_row(f.data(), res.data(), n);
+        return res;
+    };
+    const auto d_q  = numbers(n_embd*n_head*16);
+    const auto d_iq = numbers(dim*heads*16);
+    const auto d_iw = numbers(heads*16);
+    const auto d_ik = halves(dim*n_kv);
+    const auto d_k  = halves(n_embd*n_kv);
+    const auto d_v  = halves(n_embd*n_kv);
+    // one chat in all cells, the tokens are its last ones
+    std::vector<int32_t> d_cells(n_kv + n_kv/32, -1);
+    std::iota(d_cells.begin(), d_cells.begin() + n_kv, 0);
+
+    typedef std::pair<std::vector<int32_t>, std::vector<float>> result;
+    const auto pass = [&](int64_t first, int64_t n) {
+        ggml_init_params ip = { 32*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+        ggml_context_ptr ctx_ptr(ggml_init(ip));
+        ggml_context * ctx = ctx_ptr.get();
+        ggml_tensor * q  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, n_embd, 1, n_head, n);
+        ggml_tensor * iq = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, dim, heads, n);
+        ggml_tensor * iw = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, heads, n);
+        ggml_tensor * ik = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, dim, 1, n_kv);
+        ggml_tensor * k  = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_embd, n_kv);
+        ggml_tensor * v  = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_embd, n_kv);
+        ggml_tensor * visible = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_kv + n_kv/32 + 2*n);
+        ggml_tensor * a_select[] = { iq, ik, iw, visible };
+        ggml_tensor * select = ggml_custom_4d(ctx, GGML_TYPE_I32, n_top, (select_size(n_kv, n, n_top, n) + n_top*4 - 1)/(n_top*4), 1, 1, a_select, 4, nullptr, 1, const_cast<char *>("ggml_internal_kv_select"));
+        select->op_params[GGML_INTERNAL_OP_PARAMS] = (int32_t) n;
+        ggml_tensor * picks = ggml_view_2d(ctx, select, n_top, n, select->nb[1], 0);
+        ggml_tensor * mask  = ggml_custom_4d(ctx, GGML_TYPE_F16, n_top, 1, 1, n, &picks, 1, nullptr, 1, const_cast<char *>("ggml_internal_kv_mask"));
+        ggml_tensor * out   = ggml_flash_attn_ext_rows(ctx, q, k, v, mask, picks, 1.0f/sqrtf(n_embd), 0.0f, 0.0f);
+        ggml_prec_set_acc(out, GGML_PREC_F32);
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, out);
+        ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx, backend));
+        result res;
+        if (!buf) {
+            return res;
+        }
+        const auto set = [&](ggml_tensor * t, const float * all) {
+            const size_t size = ggml_nelements(t)/n;
+            ggml_backend_tensor_set(t, all + first*size, 0, ggml_nbytes(t));
+        };
+        set(q, d_q.data());
+        set(iq, d_iq.data());
+        set(iw, d_iw.data());
+        ggml_backend_tensor_set(ik, d_ik.data(), 0, ggml_nbytes(ik));
+        ggml_backend_tensor_set(k,  d_k.data(),  0, ggml_nbytes(k));
+        ggml_backend_tensor_set(v,  d_v.data(),  0, ggml_nbytes(v));
+        std::vector<int32_t> d_visible = d_cells;
+        for (int64_t i = 0; i < n; ++i) {
+            d_visible.push_back((int32_t) (n_kv - 16 + first + i)); // position
+            d_visible.push_back(0);                                 // sequence
+        }
+        ggml_backend_tensor_set(visible, d_visible.data(), 0, ggml_nbytes(visible));
+        if (ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS) {
+            res.first.resize(n_top*n);
+            res.second.resize(ggml_nelements(out));
+            ggml_backend_tensor_get(picks, res.first.data(), 0, res.first.size()*sizeof(int32_t));
+            ggml_backend_tensor_get(out, res.second.data(), 0, ggml_nbytes(out));
+        }
+        return res;
+    };
+    std::vector<result> alone;
+    for (int64_t i = 0; i < 16; ++i) {
+        alone.push_back(pass(i, 1));
+    }
+    const size_t size = alone[0].second.size();
+    for (int64_t n = 2; n <= 16; ++n) {
+        const std::string name = "n_kv=" + std::to_string(n_kv) + " beside " + std::to_string(n - 1) + " tokens";
+        const result all = pass(0, n);
+        bool cells = size > 0 && all.second.size() == n*size;
+        bool bits  = cells;
+        for (int64_t i = 0; bits && i < n; ++i) {
+            cells = cells && std::equal(alone[i].first.begin(), alone[i].first.end(), all.first.begin() + i*n_top);
+            bits  = memcmp(alone[i].second.data(), all.second.data() + i*size, size*sizeof(float)) == 0;
+        }
+        check(cells, "other cells", name);
+        check(bits, "other numbers", name);
+    }
 }
 
 // every pick has to find its row in the pool
@@ -728,6 +827,12 @@ int main(int argc, char ** argv) {
     setvbuf(stdout, nullptr, _IOLBF, 0); // the ROCm runtime can crash at exit
     ggml_backend_load_all();
     int n_dev = 0;
+    // arguments: bench, or PART/PARTS for a part of the cases
+    int part = 1, n_part = 1, n_case = 0;
+    if (argc > 1 && sscanf(argv[1], "%d/%d", &part, &n_part) == 2 && (part < 1 || part > n_part)) {
+        return 1;
+    }
+    auto mine = [&]() { return n_case++ % n_part == part - 1; };
     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
         ggml_backend_dev_t dev = ggml_backend_dev_get(i);
         if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU || ggml_backend_dev_host_buffer_type(dev) == nullptr) {
@@ -739,13 +844,26 @@ int main(int argc, char ** argv) {
             printf("testing %s (%s) with reveries,gemm\n", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev));
             for (int64_t n_kv : { 2048, 12544, 65536, 100096 }) {
                 for (int64_t n_tokens : { 33, 500 }) {
-                    if (n_tokens*n_kv > 40000000) {
+                    if (n_tokens*n_kv > 40000000 || !mine()) {
                         continue;
                     }
                     run(gemm.get(), { n_kv, n_tokens, n_tokens, 1, 1.0f, false, false, 0, true });
                     run(gemm.get(), { n_kv, n_tokens, 16,       3, 0.7f, false, false, 0, true });
                     run(gemm.get(), { n_kv, n_tokens, 8, 2, 0.9f, true, false, 0, true });
                     run(gemm.get(), { n_kv, n_tokens, 16, 1, 1.0f, false, false, n_kv/2/256*256, true });
+                }
+            }
+            typedef bool    (*has_kernels_t)(ggml_backend_dev_t);
+            typedef int64_t (*count_t)(ggml_backend_t, const char *);
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+            auto * has_kernels = (has_kernels_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_gemv");
+            auto * count       = (count_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_tuned_count");
+            if (has_kernels && count) {
+                check((count(gemm.get(), "gemm") > 0) == has_kernels(dev), "gemm did not score as expected", "reveries,gemm");
+            }
+            for (int64_t n_kv : { 1024, 8192, 65536 }) {
+                if (mine()) {
+                    run_beside(gemm.get(), n_kv);
                 }
             }
         }
@@ -762,7 +880,7 @@ int main(int argc, char ** argv) {
         }
         for (int64_t n_kv : { 256, 2048, 2304, 8192, 12288, 12544, 16384, 65536, 100096, 262144 }) {
             for (int64_t n_tokens : { 1, 2, 7, 8, 33, 500 }) {
-                if (n_tokens > n_kv || n_tokens*n_kv > 40000000) {
+                if (n_tokens > n_kv || n_tokens*n_kv > 40000000 || !mine()) {
                     continue;
                 }
                 for (bool gather : { true, false }) {
@@ -776,6 +894,9 @@ int main(int argc, char ** argv) {
             }
         }
         for (int64_t n_tokens : { 1, 2 }) {
+            if (!mine()) {
+                continue;
+            }
             run_pool(backend.get(), 65536, n_tokens, 2048, 8192, 60, 0.60f);
             run_pool(backend.get(), 65536, n_tokens, 2048, 4096, 60, 0.60f); // two tokens can need the whole pool
             run_pool(backend.get(),  9216, n_tokens, 2048, 4096, 60, 0.30f);
@@ -785,6 +906,9 @@ int main(int argc, char ** argv) {
         }
         for (int64_t n_kv : { 1024, 8192, 65536 }) { // other chats in the first cells
             for (int64_t n_tokens : { 1, 2, 33, 500 }) {
+                if (!mine()) {
+                    continue;
+                }
                 for (int64_t first : { (int64_t) 256, n_kv/2, n_kv - 512 }) {
                     run(backend.get(), { n_kv, n_tokens, 16, 1, 1.0f, false, false, first });
                     run(backend.get(), { n_kv, n_tokens, 16, 3, 0.7f, false, false, first });
@@ -795,6 +919,9 @@ int main(int argc, char ** argv) {
             }
         }
         for (int64_t n_tokens : { 1, 2 }) {
+            if (!mine()) {
+                continue;
+            }
             run_map(backend.get(), 65536,  16384, n_tokens, 2048);
             run_map(backend.get(), 262144, 98304, n_tokens, 2048);
             run_map(backend.get(), 4096,   3072,  n_tokens, 1024);

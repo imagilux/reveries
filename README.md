@@ -13,13 +13,14 @@ Example: Mistral 5 Nano (53 GB) on an RX 9070 XT (16 GB) writes 55 tokens per se
 
 - **Weight streaming:** the experts stay in RAM or partly on the SSD, and the GPU caches the ones used most (`expert-ram`, `expert-heat`).
 - **Predictive expert prefetching:** missing experts are copied while the GPU computes, as soon as they are known or guessed, and the next layer's experts while a prompt is read (`prefetch-token`, `prefetch-prompt`).
-- **Cache-aware routing:** experts already on the GPU are preferred, off by default because the answers change (`cache-routing`).
+- **Cache-aware routing:** experts already on the GPU are preferred, off by default because the answers change (`cache-routing=N%`). With `auto:N%` the trial chooses how much, up to your limit.
 - **KV indexed paging (like [MFlashKV](https://github.com/MiniMax-AI/MFlashKV) but generic):** the index stays on the GPU and only the KV entries that a token picks are loaded from RAM, so far for the Mistral 5 Nano and Qwen4 model types (`kv-paging`, `kv-pool`).
 - **KV entries on the SSD** for chats longer than the RAM holds (`kv-ram`, `kv-dir`).
 - **One RAM limit** for the experts and the KV cache together (`ram-max`).
 - **Hardware discovery:** sizes are picked at the start from the GPU, its link, the RAM and the model, with fallbacks and warnings.
 - **A short trial** after loading keeps the fastest choices (`tune`, `lookup`).
-- **CPU help on slow links:** the CPU computes the missing experts instead of copying them (`cpu-share`).
+- **CPU help on slow links:** the CPU computes the missing experts, and all those of short prompts, instead of copying them (`cpu-share`).
+- **Drafts that pay off:** with a draft head, each step checks only as many guessed tokens as are worth their time (`draft-depth`), copies text that the chat repeats (`draft-copy`), and guesses with less work (`draft-vocab`, `draft-pass`).
 - **Experts locked in RAM**, so the system can't swap or move them while the GPU reads them (`ram-lock`).
 - **Small GPUs:** experts are copied one tensor at a time, so 8 GB cards fit.
 - **Kernels tuned for RDNA4:** decode, prompts and fused steps (`gemv`, `gemm`, `fuse`).
@@ -65,4 +66,12 @@ All options are in the help:
 
 ```bash
 docker compose run --rm reveries --help
+```
+
+## Run the tests
+
+They need the GPU for some minutes. Stop the engine first:
+
+```bash
+docker compose run --rm --build test
 ```

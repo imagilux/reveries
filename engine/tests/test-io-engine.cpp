@@ -49,6 +49,12 @@ static void test_options() {
         CHECK(common_io_engine_str(io) == "reveries", "%s", common_io_engine_str(io).c_str());
     }
     {
+        const auto copy = common_io_engine_parse("reveries,prefetch-token=copy");
+        const auto on   = common_io_engine_parse("reveries,prefetch-token=copy,prefetch-token=on");
+        CHECK(copy.warnings.empty() && copy.prefetch_token == COMMON_IO_AUTO && common_io_engine_to_llama(copy).prefetch_copy && common_io_engine_to_llama(copy).prefetch_token, "prefetch-token=copy");
+        CHECK(on.prefetch_token == COMMON_IO_ON && !common_io_engine_to_llama(on).prefetch_copy, "prefetch-token=on after copy");
+    }
+    {
         // spaces and line breaks, e.g. from a folded yaml text
         const auto io = common_io_engine_parse(" Reveries ,\n  kv-paging=on, prefetch_token=off ,prefetch-prompt=true,kv-pool=4096, expert-ram=32G,expert-heat=/state/uses,lookup=cpu, gemv=off, gemm=off, ram-lock=off, fuse=off, cpu-share=on,");
         CHECK(io.reveries && io.warnings.empty(), "%s", join(io.warnings).c_str());
@@ -104,11 +110,57 @@ static void test_options() {
         CHECK(common_io_engine_parse(common_io_engine_str(io)).cache_routing == io.cache_routing, "%s", common_io_engine_str(io).c_str());
     }
     CHECK(common_io_engine_str(common_io_engine_parse("reveries,cache-routing=10%")) == "reveries,cache-routing=10%", "cache-routing in the value");
+    {
+        // with permission: still off until the trial
+        const auto io = common_io_engine_parse("reveries,cache-routing=auto:25%");
+        CHECK(io.warnings.empty() && io.cache_routing == 0.0f && io.cache_routing_max == 0.25f && common_io_engine_to_llama(io).cache_routing == 0.0f, "cache-routing=auto:25%%");
+        CHECK(common_io_engine_str(io) == "reveries,cache-routing=auto:25%", "%s", common_io_engine_str(io).c_str());
+        CHECK(common_io_engine_parse("reveries,cache-routing=auto:25%,cache-routing=off").cache_routing_max == 0.0f, "off after auto");
+        CHECK(common_io_engine_parse("reveries,cache-routing=auto:25%,cache-routing=10%").cache_routing_max == 0.0f, "10%% after auto");
+    }
+    // drafts: the tokens with a copy from the chat
+    const std::pair<const char *, int> copies[] = { { "auto", -1 }, { "on", 11 }, { "off", 0 }, { "0", 0 }, { "1", 1 }, { "11", 11 }, { "30", 30 } };
+    for (const auto & [text, value] : copies) {
+        const auto io = common_io_engine_parse(std::string("reveries,draft-copy=") + text);
+        CHECK(io.warnings.empty() && io.draft_copy == value, "draft-copy=%s gives %d", text, io.draft_copy);
+        CHECK(common_io_engine_parse(common_io_engine_str(io)).draft_copy == value, "%s", common_io_engine_str(io).c_str());
+    }
+    for (const char * off : { "draft-vocab=off", "draft-pass=off", "draft-depth=off", "draft-copy=off" }) {
+        const auto io = common_io_engine_parse(std::string("reveries,") + off);
+        CHECK(io.warnings.empty() && common_io_engine_str(io) == std::string("reveries,") + off, "%s: %s", off, common_io_engine_str(io).c_str());
+        CHECK(common_io_engine_help().find(std::string(off).substr(0, std::string(off).find('=')) + "=auto|on|off") != std::string::npos, "help of %s", off);
+    }
+    // taking tokens back needs at most 2% of the GPU memory
+    CHECK(common_io_engine_draft_copy(-1, 0, 16*GiB) == 11, "nothing kept for a token");
+    CHECK(common_io_engine_draft_copy(-1, 17*MiB, 16*GiB) == 11, "17 MiB for a token");
+    CHECK(common_io_engine_draft_copy(-1, 40*MiB, 16*GiB) == 8, "40 MiB for a token");
+    CHECK(common_io_engine_draft_copy(-1, 17*MiB, 8*GiB) == 9, "a smaller GPU");
+    CHECK(common_io_engine_draft_copy(-1, 109*MiB, 16*GiB) == 3, "109 MiB for a token");
+    CHECK(common_io_engine_draft_copy(-1, 1*GiB, 16*GiB) == 0, "less than 3 are not worth it");
+    CHECK(common_io_engine_draft_copy(20, 1*GiB, 16*GiB) == 20 && common_io_engine_draft_copy(0, 0, 16*GiB) == 0, "as asked");
+    // cpu-share: the batches that leave their experts to the CPU
+    CHECK(common_io_engine_cpu_batch(128, 1300.0, 3000.0, 512) == 512, "much faster on the CPU");
+    CHECK(common_io_engine_cpu_batch(128, 1300.0, 3000.0, 256) == 256, "at most as many as asked");
+    CHECK(common_io_engine_cpu_batch(128, 1300.0, 1900.0, 512) == 256, "a bit faster on the CPU");
+    CHECK(common_io_engine_cpu_batch(128, 1300.0, 1300.0, 512) == 128, "the same");
+    CHECK(common_io_engine_cpu_batch(128, 1300.0, 500.0, 512) == 0, "copies are faster");
+    CHECK(common_io_engine_cpu_batch(128, 0.0, 500.0, 512) == 0 && common_io_engine_cpu_batch(0, 1.0, 1.0, 512) == 0, "not measured");
+    CHECK(common_io_engine_cpu_batch(128, 1300.0, 3000.0, 0) == 0, "switched off");
+    // ms per token of off, 1/4, 1/2 and all: the smallest value
+    // that is clearly faster
+    const std::pair<std::vector<double>, size_t> trials[] = {
+        { { 20.0, 20.1, 19.9, 19.8 }, 0 }, { { 20.0, 19.9, 19.5, 19.3 }, 3 }, { { 20.0, 18.0, 17.9, 18.2 }, 1 },
+        { { 20.0, 19.0, 18.0, 17.0 }, 3 }, { { 20.0, 21.0, 22.0, 23.0 }, 0 }, { { 20.0, 19.5, 17.1, 17.0 }, 2 }, { {}, 0 }, { { 20.0 }, 0 },
+    };
+    for (const auto & [ms, want] : trials) {
+        CHECK(common_io_engine_routing(ms) == want, "cache-routing trial with %zu values: entry %zu, not %zu", ms.size(), common_io_engine_routing(ms), want);
+    }
 
     // mistakes give a warning, the default stays
     for (const char * bad : { "kv-paging=maybe", "kv-paging=2", "kv-paging=", "kv-pool=-1", "kv-pool=many", "kv-pool=99999", "kv-pool=", "expert-ram=0", "expert-ram=lots", "expert-ram=-5G", "expert-ram=32X", "expert-ram=", "expert-ram=nan",
             "expert-heat=", "lookup=tpu", "prefetch-token=ja", "kv-pageing=on", "expert-ram", "expert-heat", "=on", "=",
-            "gemv=fast", "gemv=", "gemm=fast", "gemm=", "cpu-share=half", "cpu-share=", "ram-lock=sometimes", "ram-lock=", "fuse=more", "fuse=", "cache-routing", "cache-routing=", "cache-routing=-5%", "cache-routing=150%", "cache-routing=lots", "cache-routing=10x", "cache-routing=on",
+            "gemv=fast", "gemv=", "gemm=fast", "gemm=", "cpu-share=half", "cpu-share=", "ram-lock=sometimes", "ram-lock=", "fuse=more", "fuse=", "cache-routing", "cache-routing=", "cache-routing=-5%", "cache-routing=150%", "cache-routing=auto", "cache-routing=auto:", "cache-routing=auto:0%", "cache-routing=auto:-5%", "cache-routing=auto:lots", "cache-routing=auto:200%", "cache-routing=lots", "cache-routing=10x", "cache-routing=on",
+            "draft-vocab=some", "draft-vocab=", "draft-pass=two", "draft-depth=3", "draft-depth=", "draft-copy=31", "draft-copy=100", "draft-copy=-2", "draft-copy=lots", "draft-copy=",
             "ram-max=lots", "ram-max=0", "ram-max=-1G", "ram-max=", "ram-max" }) {
         const auto io = common_io_engine_parse(std::string("reveries,") + bad);
         std::string name = bad;
@@ -130,7 +182,29 @@ static void test_options() {
         CHECK(thrown, "'%s' is no engine", bad);
     }
     CHECK(common_io_engine_help().find("kv-paging=auto|on|off") != std::string::npos, "help");
-    CHECK(common_io_engine_help().find("cache-routing=off|N%") != std::string::npos, "help of cache-routing");
+    CHECK(common_io_engine_help().find("cache-routing=off|N%|auto:N%") != std::string::npos, "help of cache-routing");
+}
+
+// the speed that counts is the one that lasts
+static void test_link() {
+    const std::pair<std::vector<double>, double> cases[] = {
+        { { 52.1, 52.6, 52.4, 52.5, 52.6 }, 52.5 }, // fast
+        { {  6.7,  6.6,  6.7,  6.8,  6.7 },  6.7 }, // slow
+        { {  6.7, 31.0,  6.6,  6.7, 28.0 },  6.7 }, // slow, some copies look fast
+        { { 52.6,  3.1, 52.4, 52.5,  9.0 }, 52.4 }, // fast, some copies wait
+        { {  6.7, 30.0 }, 6.7 },                    // the lower one of two
+        { {}, 0.0 },                                // not measured
+        { { 0.0, 0.0, 0.0 }, 0.0 },
+    };
+    common_params_io_engine io = common_io_engine_parse("reveries");
+    for (const auto & [samples, want] : cases) {
+        common_io_pc pc;
+        std::string why;
+        pc.link_gbps = common_io_link_gbps(samples);
+        CHECK(std::fabs(pc.link_gbps - want) < 1e-9, "%.1f instead of %.1f GB/s", pc.link_gbps, want);
+        const bool slow = want > 0.0 && want < 12.0;
+        CHECK(common_io_engine_cpu_share(io, pc, why) == (slow ? 1.0f : 0.0f) && why.find(want == 0.0 ? "not measured" : slow ? "slow" : "fast") != std::string::npos, "%.1f GB/s: %s", want, why.c_str());
+    }
 }
 
 // a model and what it takes
@@ -303,6 +377,8 @@ static void check_plan(const common_io_wish & wish, const common_io_pc & pc, fak
     CHECK(s.kv_share == 0.0 || (s.kv_share > 0.0 && s.kv_share < 1.0 && s.kv_paging && pc.kv_drive >= 0), "%s", info.c_str());
     CHECK(s.kv_share == 0.0 || wish.io.kv_ram > 0 || (wish.n_ctx > 0 && mentions(plan.warnings, "the KV cache does not fit in the RAM")), "%s", info.c_str());
     CHECK(wish.io.kv_ram != 0 || s.kv_share == 0.0, "%s", info.c_str());
+    // a given kv-ram is kept, or a warning says why not
+    CHECK(wish.io.kv_ram <= 0 || !s.kv_paging || need.ram_context <= wish.io.kv_ram || mentions(plan.warnings, "kv-ram="), "KV in RAM: %" PRId64 " of %" PRId64 " MiB, %s", need.ram_context/MiB, wish.io.kv_ram/MiB, info.c_str());
     // nothing given: no warning, except what makes it slower
     if (s.draft && wish.n_ctx == 0 && wish.n_ubatch == 0 && wish.cache == 0 && !wish.load_mode && !wish.prompt_ram_given && wish.io.kv_paging != COMMON_IO_ON && wish.io.prefetch_token != COMMON_IO_ON &&
             wish.io.prefetch_prompt != COMMON_IO_ON && wish.io.lookup_gpu != COMMON_IO_ON && wish.io.expert_ram < 0 && wish.io.kv_ram < 0 && wish.io.ram_max < 0) {
@@ -544,6 +620,17 @@ static void test_kv_file() {
         fake g { nano, big };
         const auto none = decide(w, big, g);
         CHECK(none.sizes.kv_share == 0.0 && mentions(none.warnings, "kv-ram=1.0 GiB is not possible: it needs one GPU"), "%s", join(none.warnings).c_str());
+        // less than one step needs: more is used, and both are said
+        w.io.kv_ram = 10*MiB;
+        big.kv_drive = 100*GiB;
+        fake k { nano, big };
+        check_plan(w, big, k, "nano, kv-ram=10M");
+        const auto tiny = decide(w, big, k);
+        common_io_need least;
+        k.measure(tiny.sizes, least);
+        CHECK(tiny.sizes.kv_share > 0.0 && tiny.warnings.size() == 1 && mentions(tiny.warnings, "kv-ram=10 MiB is too small, " + std::to_string(least.ram_context/MiB) + " MiB is used"), "share %.6f, %" PRId64 " MiB: %s",
+            tiny.sizes.kv_share, least.ram_context/MiB, join(tiny.warnings).c_str());
+        big.kv_drive = -1;
         // more than the KV cache needs: all of it in RAM
         w.io.kv_ram = 16*GiB;
         fake h { nano, big };
@@ -715,6 +802,7 @@ static void test_random(size_t n) {
 
 int main() {
     test_options();
+    test_link();
     test_known();
     test_pseudo_moe();
     test_kv_file();

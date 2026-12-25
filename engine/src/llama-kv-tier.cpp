@@ -33,36 +33,39 @@ llama_kv_tier::llama_kv_tier(uint32_t kv_size, uint32_t n_slots, int64_t row_siz
     kv_size(kv_size), n_slots(n_slots), row_size(row_size), buft(buft), dir(dir.empty() ? "/var/tmp" : dir), used(std::move(used)) {
     GGML_ASSERT(n_slots > 0 && n_slots <= kv_size && row_size > 0);
     n_staging = std::max<int64_t>(tier_run, tier_staging/row_size);
-    const size_t size_slots = tier_pad(2*(size_t) n_slots*row_size);
-    const size_t size_map   = tier_pad((size_t) kv_size*sizeof(int32_t));
-    host_size = n_layer*(size_slots + size_map) + 2*tier_pad(n_staging*row_size) + 2*tier_pad(n_staging*row_size) + tier_pad(2*tier_run*row_size);
+    const size_t size_slots   = tier_pad(2*(size_t) n_slots*row_size);
+    const size_t size_map     = tier_pad((size_t) kv_size*sizeof(int32_t));
+    const size_t size_staging = tier_pad(2*(size_t) n_staging*row_size);
+    const size_t size_raw_w   = tier_pad(2*(size_t) tier_run*row_size);
+    host_size = n_layer*(size_slots + size_map) + 2*size_staging + size_raw_w + tier_align;
 
     layers.resize(n_layer);
 
     // triggers: host weights, sched_copy runs before readers
     ggml_init_params ip = { n_layer*ggml_tensor_overhead(), nullptr, true };
-    ctx = ggml_init(ip);
+    ctx.reset(ggml_init(ip));
     for (uint32_t i = 0; i < n_layer; ++i) {
-        ggml_tensor * t = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+        ggml_tensor * t = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, 1);
         ggml_format_name(t, "kv_tier.trigger-%u", i);
         layers[i].trigger = t;
         of_trigger[t] = i;
     }
-    buf_cpu = ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_cpu_buffer_type());
-    if (buf_cpu == nullptr) {
+    buf_cpu.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_cpu_buffer_type()));
+    if (!buf_cpu) {
         throw std::runtime_error("failed to allocate the triggers of the KV cache file");
     }
-    ggml_backend_buffer_set_usage(buf_cpu, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    ggml_backend_buffer_set_usage(buf_cpu.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
     if (no_alloc) {
         return;
     }
 
-    buf = ggml_backend_buft_alloc_buffer(buft, host_size);
-    if (buf == nullptr) {
+    buf.reset(ggml_backend_buft_alloc_buffer(buft, host_size));
+    if (!buf) {
         throw std::runtime_error(format("failed to allocate %.0f MiB of pinned memory for the KV cache", host_size/1048576.0));
     }
-    uint8_t * base = (uint8_t *) ggml_backend_buffer_get_base(buf);
+    // whole blocks, for direct I/O
+    uint8_t * base = (uint8_t *) tier_pad((uintptr_t) ggml_backend_buffer_get_base(buf.get()));
     for (uint32_t i = 0; i < n_layer; ++i) {
         layer & l = layers[i];
         l.slots = base;
@@ -83,11 +86,9 @@ llama_kv_tier::llama_kv_tier(uint32_t kv_size, uint32_t n_slots, int64_t row_siz
         l.base = (int64_t) i*kv_size*2*row_size;
     }
     staging = base;
-    raw     = (uint8_t *) aligned_alloc(tier_align, 2*tier_pad(n_staging*row_size));
-    raw_w   = (uint8_t *) aligned_alloc(tier_align, tier_pad(2*tier_run*row_size));
-    if (raw == nullptr || raw_w == nullptr) {
-        throw std::runtime_error("failed to allocate memory for the KV cache file");
-    }
+    raw     = staging + size_staging;
+    raw_w   = raw     + size_staging;
+    GGML_ASSERT(raw_w + size_raw_w <= (uint8_t *) ggml_backend_buffer_get_base(buf.get()) + host_size);
 
     open_file((int64_t) n_layer*kv_size*2*row_size);
 
@@ -117,16 +118,14 @@ llama_kv_tier::~llama_kv_tier() {
     if (thread_w.joinable()) {
         thread_w.join();
     }
+}
+
+llama_kv_tier::file_handle::~file_handle() {
 #ifdef __linux__
     if (fd >= 0) {
         close(fd);
     }
 #endif
-    free(raw);
-    free(raw_w);
-    ggml_backend_buffer_free(buf);
-    ggml_backend_buffer_free(buf_cpu);
-    ggml_free(ctx);
 }
 
 void llama_kv_tier::open_file(int64_t size) {
@@ -142,6 +141,7 @@ void llama_kv_tier::open_file(int64_t size) {
         throw std::runtime_error(format("%s has %.1f GiB free, the KV cache file needs %.1f GiB", dir.c_str(),
             (double) st.f_bavail*st.f_bsize/(1ll << 30), (double) size/(1ll << 30)));
     }
+    int & fd = file.fd;
     // direct I/O skips the page cache, for rows of whole blocks
     const bool aligned = row_size % 512 == 0 && (uintptr_t) layers[0].slots % 512 == 0;
     for (int attempt = aligned ? 0 : 1; attempt < 2 && fd < 0; ++attempt) {
@@ -240,7 +240,7 @@ void llama_kv_tier::reader() {
             for (int k = 0; k < j.n_iov; ++k) {
                 want += (ssize_t) v[k].iov_len;
             }
-            const ssize_t got = r->write ? pwritev(fd, v, j.n_iov, j.offset) : preadv(fd, v, j.n_iov, j.offset);
+            const ssize_t got = r->write ? pwritev(file.fd, v, j.n_iov, j.offset) : preadv(file.fd, v, j.n_iov, j.offset);
             if (got != want) {
                 r->error = got < 0 ? errno : EIO;
             }
@@ -285,7 +285,7 @@ void llama_kv_tier::writer() {
                 memcpy(raw_w + (2*(k - i) + 1)*row_size, l.slots + ((int64_t) n_slots + batch[k].slot)*row_size, row_size);
             }
             const ssize_t want = (ssize_t) (2*(j - i)*row_size);
-            if (pwrite(fd, raw_w, want, l.base + (int64_t) batch[i].cell*2*row_size) != want) {
+            if (pwrite(file.fd, raw_w, want, l.base + (int64_t) batch[i].cell*2*row_size) != want) {
                 GGML_ABORT("the KV cache file: %s", strerror(errno));
             }
             for (size_t k = i; k < j; ++k) {
@@ -582,6 +582,7 @@ void llama_kv_tier::stream(ggml_backend_t backend, layer & l, const ggml_tensor 
     std::vector<part> parts;
     int64_t n_rows = 0;
     int64_t n_all  = 0;
+    ggml_tensor * dst = const_cast<ggml_tensor *>(node);
     auto copy = [&]() {
         read_parts(l, first, parts);
         // K and V of the parts each in one piece, for the device
@@ -590,8 +591,8 @@ void llama_kv_tier::stream(ggml_backend_t backend, layer & l, const ggml_tensor 
                 memcpy(staging + (q.at + k)*row_size,             raw + (2*(q.at + k))*row_size,     row_size);
                 memcpy(staging + (n_staging + q.at + k)*row_size, raw + (2*(q.at + k) + 1)*row_size, row_size);
             }
-            ggml_backend_tensor_set_async(backend, (ggml_tensor *) node, staging + q.at*row_size,               q.i*row_size,                q.n*row_size);
-            ggml_backend_tensor_set_async(backend, (ggml_tensor *) node, staging + (n_staging + q.at)*row_size, node->nb[2] + q.i*row_size, q.n*row_size);
+            ggml_backend_tensor_set_async(backend, dst, staging + q.at*row_size,               q.i*row_size,                q.n*row_size);
+            ggml_backend_tensor_set_async(backend, dst, staging + (n_staging + q.at)*row_size, node->nb[2] + q.i*row_size, q.n*row_size);
         }
         // the staging memory is used again
         ggml_backend_synchronize(backend);
@@ -609,8 +610,8 @@ void llama_kv_tier::stream(ggml_backend_t backend, layer & l, const ggml_tensor 
             while (j < n && l.map[first + j] < 0 && !used((uint32_t) (first + j))) {
                 j++;
             }
-            ggml_backend_tensor_memset((ggml_tensor *) node, 0, i*row_size,               (j - i)*row_size);
-            ggml_backend_tensor_memset((ggml_tensor *) node, 0, node->nb[2] + i*row_size, (j - i)*row_size);
+            ggml_backend_tensor_memset(dst, 0, i*row_size,               (j - i)*row_size);
+            ggml_backend_tensor_memset(dst, 0, node->nb[2] + i*row_size, (j - i)*row_size);
             i = j;
             continue;
         }

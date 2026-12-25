@@ -32,13 +32,19 @@ struct common_params_io_engine {
     common_io_switch ram_lock        = COMMON_IO_AUTO;
     common_io_switch fuse            = COMMON_IO_AUTO;
     common_io_switch cpu_share       = COMMON_IO_AUTO;
+    common_io_switch draft_vocab     = COMMON_IO_AUTO;
+    common_io_switch draft_pass      = COMMON_IO_AUTO;
+    common_io_switch draft_depth     = COMMON_IO_AUTO;
 
+    bool        prefetch_copy = false; // prefetch_token without the post from within a graph
+    int32_t     draft_copy = -1; // most tokens, 0 = off, -1 = auto
     uint32_t    kv_pool    = 8192;
     int64_t     kv_ram     = -1; // bytes for the rows of the KV cache, 0 = all, -1 = auto
     std::string kv_dir;          // folder of the file with the other rows, empty = /var/tmp
     int64_t     expert_ram = -1; // bytes, 0 = all the experts, -1 = auto
     int64_t     ram_max    = -1; // experts + KV cache in RAM, 0 = off, -1 = auto
-    float       cache_routing = 0.0f; // 0.1 = 10%, 0 = off
+    float       cache_routing     = 0.0f; // 0.1 = 10%, 0 = off
+    float       cache_routing_max = 0.0f; // the trial tries up to this, 0 = never
     bool        tune = true;          // try the choices that can be switched, keep the fastest
     std::string expert_heat;
 
@@ -53,6 +59,7 @@ struct common_params_io_engine {
     bool lowering = true; // sizes that are too large may be lowered
     bool lookup_both = false; // the GPU and the CPU can look up, the trial chooses
     int64_t ram_cap = 0;      // the limit for the experts and the KV cache in RAM, 0 = none
+    uint32_t cpu_batch = 0;   // cpu-share: batches up to this do not copy their experts either
     std::string idle;     // why there is nothing to move
     std::string why_kv_paging; // why these are off
     std::string why_prefetch_token;
@@ -61,6 +68,7 @@ struct common_params_io_engine {
     std::string why_gemm;
     std::string why_ram_lock;
     std::string why_cpu_share;
+    std::string why_draft_copy;
     bool must_kv_paging       = false; // the user asked for these with =on
     bool must_prefetch_token  = false;
     bool must_prefetch_prompt = false;
@@ -117,8 +125,24 @@ struct common_io_pc {
     double  link_gbps      = 0.0;   // slowest copy from RAM to a GPU, GB/s, 0 = unknown
 };
 
+// GB/s that a link keeps up: the median, so a copy that looks
+// fast or has to wait does not count. 0 = not measured
+double common_io_link_gbps(std::vector<double> samples);
+
+// most tokens of a draft with a copy from the chat, by the GPU
+// memory that taking back one more token needs
+int32_t common_io_engine_draft_copy(int32_t wish, int64_t bytes_per_token, int64_t memory);
+
+// cache-routing: the entry to use, by the ms per token of off
+// and of larger and larger values. 0 = off is fast enough
+size_t common_io_engine_routing(const std::vector<double> & ms);
+
 // the share of missing experts that the CPU computes, and why
 float common_io_engine_cpu_share(const common_params_io_engine & io, const common_io_pc & pc, std::string & why);
+
+// cpu-share: up to how many tokens a batch leaves its experts
+// to the CPU, by the ms of n tokens there and with copies
+uint32_t common_io_engine_cpu_batch(uint32_t n, double cpu_ms, double copy_ms, uint32_t n_max);
 
 struct common_io_model {
     uint32_t n_expert    = 0;
