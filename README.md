@@ -20,6 +20,7 @@ Example: Mistral 5 Nano (53 GB) on an RX 9070 XT (16 GB) writes 55 tokens per se
 - **Hardware discovery:** sizes are picked at the start from the GPU, its link, the RAM and the model, with fallbacks and warnings.
 - **A short trial** after loading keeps the fastest choices (`tune`, `lookup`).
 - **CPU help on slow links:** the CPU computes the missing experts, and all those of short prompts, instead of copying them (`cpu-share`).
+- **A second GPU with a slow link** keeps experts that the first one often misses, and computes them there (`second-gpu`).
 - **Drafts that pay off:** with a draft head, each step checks only as many guessed tokens as are worth their time (`draft-depth`), copies text that the chat repeats (`draft-copy`), and guesses with less work (`draft-vocab`, `draft-pass`).
 - **Experts locked in RAM**, so the system can't swap or move them while the GPU reads them (`ram-lock`).
 - **Small GPUs:** experts are copied one tensor at a time, so 8 GB cards fit.
@@ -37,10 +38,11 @@ docker compose build
 
 This downloads llama.cpp b13449, adds our sources from `engine/`, applies `llama.cpp.patch`, and compiles it for ROCm.
 
-By default, the image is made for the RX 9070 XT, the only card tested so far. For another one, set its architecture:
+By default, the image is made for the RX 9070 XT, the card that we test with, and also with an RX 6600 as a second one. For another card, set its architecture. For two cards, name both:
 
 ```bash
 GPU_TARGETS=gfx1100 docker compose build
+GPU_TARGETS="gfx1201;gfx1032" docker compose build
 ```
 
 ## Run a model
@@ -49,7 +51,7 @@ GPU_TARGETS=gfx1100 docker compose build
 MODEL_DIR=/path/to/models MODEL=model.gguf docker compose up -d
 ```
 
-The chat page is at http://localhost:8080. The engine uses your first GPU. For another one, add `GPU=1`.
+The chat page is at http://localhost:8080. The engine uses your first GPU. For another one, add `GPU=1`, and for two `GPU=0,1`.
 
 Some models have a draft head in a second file. It guesses the next token, which makes writing faster:
 

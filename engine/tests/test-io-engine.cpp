@@ -287,6 +287,34 @@ static common_io_plan decide(const common_io_wish & wish, const common_io_pc & p
 }
 
 // the plan fits, and each change has a warning
+static void test_second_gpu() {
+    typedef std::vector<common_io_gpu> gpus;
+    const auto check = [](const char * what, common_io_switch wish, const gpus & list, int64_t model, int first, int second, const char * why) {
+        const common_io_two_gpus res = common_io_engine_second_gpu(wish, list, model);
+        CHECK(res.second == second && (second < 0 || res.first == first) && res.why.find(why) != std::string::npos,
+            "second-gpu, %s: %d and %d (%s)", what, res.first, res.second, res.why.c_str());
+    };
+    const common_io_gpu fast = { 25.0, 15*GiB, true };
+    const common_io_gpu slow = {  3.2,  7*GiB, true };
+    const int64_t model = 48*GiB;
+    check("a slow link",          COMMON_IO_AUTO, { fast, slow },                      model,  0,  1, "slow");
+    check("the other order",      COMMON_IO_AUTO, { slow, fast },                      model,  1,  0, "slow");
+    check("three GPUs",           COMMON_IO_AUTO, { fast, slow, fast },                model,  0,  1, "slow");
+    check("one GPU",              COMMON_IO_AUTO, { fast },                            model,  0, -1, "no second GPU");
+    check("one GPU, =on",         COMMON_IO_ON,   { fast },                            model,  0, -1, "no second GPU");
+    check("no GPU",               COMMON_IO_ON,   {},                                  model, -1, -1, "no second GPU");
+    check("switched off",         COMMON_IO_OFF,  { fast, slow },                      model,  0, -1, "switched off");
+    check("the same link",        COMMON_IO_AUTO, { fast, fast },                      model,  0, -1, "similar");
+    check("the same link, =on",   COMMON_IO_ON,   { fast, fast },                      model,  0,  1, "similar");
+    check("a small model",        COMMON_IO_AUTO, { fast, slow },                      20*GiB, 0, -1, "fits");
+    check("a small model, =on",   COMMON_IO_ON,   { fast, slow },                      20*GiB, 0,  1, "slow");
+    check("not in --device",      COMMON_IO_AUTO, { fast, { 3.2, 7*GiB, false } },     model,  0, -1, "no second GPU");
+    check("not in --device, =on", COMMON_IO_ON,   { fast, { 3.2, 7*GiB, false } },     model,  0,  1, "slow");
+    check("a full GPU",           COMMON_IO_ON,   { fast, { 3.2, 100*MiB, true } },    model,  0, -1, "too little");
+    check("an unknown link",      COMMON_IO_ON,   { fast, { 0.0, 7*GiB, true } },      model,  0, -1, "no second GPU");
+}
+
+// the plan fits, and each change has a warning
 static void check_plan(const common_io_wish & wish, const common_io_pc & pc, fake & f, const std::string & what) {
     const common_io_plan plan = decide(wish, pc, f);
     const auto & s = plan.sizes;
@@ -802,6 +830,7 @@ static void test_random(size_t n) {
 
 int main() {
     test_options();
+    test_second_gpu();
     test_link();
     test_known();
     test_pseudo_moe();

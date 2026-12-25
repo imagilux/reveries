@@ -32,6 +32,7 @@ struct common_params_io_engine {
     common_io_switch ram_lock        = COMMON_IO_AUTO;
     common_io_switch fuse            = COMMON_IO_AUTO;
     common_io_switch cpu_share       = COMMON_IO_AUTO;
+    common_io_switch second_gpu      = COMMON_IO_AUTO;
     common_io_switch draft_vocab     = COMMON_IO_AUTO;
     common_io_switch draft_pass      = COMMON_IO_AUTO;
     common_io_switch draft_depth     = COMMON_IO_AUTO;
@@ -58,10 +59,13 @@ struct common_params_io_engine {
     bool one_tensor = false; // prefetch_prompt: one expert tensor at a time
     bool lowering = true; // sizes that are too large may be lowered
     bool lookup_both = false; // the GPU and the CPU can look up, the trial chooses
+    ggml_backend_dev_t second_dev = nullptr; // a GPU that only computes experts
+    int64_t second_size = 0;  // its memory for them
     int64_t ram_cap = 0;      // the limit for the experts and the KV cache in RAM, 0 = none
     uint32_t cpu_batch = 0;   // cpu-share: batches up to this do not copy their experts either
     std::string idle;     // why there is nothing to move
     std::string why_kv_paging; // why these are off
+    std::string why_second_gpu;
     std::string why_prefetch_token;
     std::string why_prefetch_prompt;
     std::string why_gemv;
@@ -71,6 +75,7 @@ struct common_params_io_engine {
     std::string why_draft_copy;
     bool must_kv_paging       = false; // the user asked for these with =on
     bool must_prefetch_token  = false;
+    bool must_second_gpu      = false;
     bool must_prefetch_prompt = false;
 
     std::shared_ptr<common_io_engine_state> state; // what the plan started from, to make it again
@@ -128,6 +133,23 @@ struct common_io_pc {
 // GB/s that a link keeps up: the median, so a copy that looks
 // fast or has to wait does not count. 0 = not measured
 double common_io_link_gbps(std::vector<double> samples);
+
+// a GPU that could run layers
+struct common_io_gpu {
+    double  link_gbps = 0.0;  // copies from RAM, 0 = unknown
+    int64_t free      = 0;    // bytes for experts
+    bool    listed    = true; // the model may use it (--device)
+};
+
+// second-gpu: the GPU with the fastest link gets the layers, the
+// one with the slowest only computes experts. -1 = none, and why
+// model: bytes of all the weights
+struct common_io_two_gpus {
+    int first  = -1;
+    int second = -1;
+    std::string why;
+};
+common_io_two_gpus common_io_engine_second_gpu(common_io_switch wish, const std::vector<common_io_gpu> & gpus, int64_t model);
 
 // most tokens of a draft with a copy from the chat, by the GPU
 // memory that taking back one more token needs
