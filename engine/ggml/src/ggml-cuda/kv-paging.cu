@@ -826,7 +826,8 @@ void ggml_cuda_kv_select(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         } else if (n == 2) {
             kv_score_walk_kernel<2><<<n_walk, KV_SCORE_KEYS, 0, stream>>>(
                 qd, (const half *) keys->data, wd, pos, bits, td, scores, n_kv, n);
-        } else if (wmma && n >= 16) {
+        } else if (wmma && n > 16) {
+            ctx.tuned.n_gemm++;
             const int n_tok   = (n + KV_WMMA_TOKENS - 1)/KV_WMMA_TOKENS;
             const int n_split = (int) std::clamp<int64_t>(4*nsm/n_tok, 1, n_kv/KV_WMMA_KEYS);
             kv_score_wmma_kernel<<<dim3(n_split, n_tok), dim3(32, 8), 0, stream>>>(

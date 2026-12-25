@@ -318,5 +318,6 @@ bool ggml_cuda_gemm(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, c
         }
     }
     CUDA_CHECK(cudaGetLastError());
+    ctx.tuned.n_gemm++;
     return true;
 }
