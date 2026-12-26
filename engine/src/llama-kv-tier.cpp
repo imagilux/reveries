@@ -28,15 +28,15 @@ static size_t tier_pad(size_t n) {
 static_assert(sizeof(struct iovec) == 2*sizeof(void *), "io_vec has the layout of iovec");
 #endif
 
-llama_kv_tier::llama_kv_tier(uint32_t kv_size, uint32_t n_slots, int64_t row_size, uint32_t n_layer, ggml_backend_buffer_type_t buft,
+llama_kv_tier::llama_kv_tier(uint32_t kv_size, uint32_t n_slots, int64_t row_size, int n_planes, uint32_t n_layer, ggml_backend_buffer_type_t buft,
         const std::string & dir, bool no_alloc, std::function<bool(uint32_t)> used) :
-    kv_size(kv_size), n_slots(n_slots), row_size(row_size), buft(buft), dir(dir.empty() ? "/var/tmp" : dir), used(std::move(used)) {
-    GGML_ASSERT(n_slots > 0 && n_slots <= kv_size && row_size > 0);
+    kv_size(kv_size), n_slots(n_slots), row_size(row_size), n_planes(n_planes), buft(buft), dir(dir.empty() ? "/var/tmp" : dir), used(std::move(used)) {
+    GGML_ASSERT(n_slots > 0 && n_slots <= kv_size && row_size > 0 && (n_planes == 1 || n_planes == 2));
     n_staging = std::max<int64_t>(tier_run, tier_staging/row_size);
-    const size_t size_slots   = tier_pad(2*(size_t) n_slots*row_size);
+    const size_t size_slots   = tier_pad((size_t) n_planes*n_slots*row_size);
     const size_t size_map     = tier_pad((size_t) kv_size*sizeof(int32_t));
-    const size_t size_staging = tier_pad(2*(size_t) n_staging*row_size);
-    const size_t size_raw_w   = tier_pad(2*(size_t) tier_run*row_size);
+    const size_t size_staging = tier_pad((size_t) n_planes*n_staging*row_size);
+    const size_t size_raw_w   = tier_pad((size_t) n_planes*tier_run*row_size);
     host_size = n_layer*(size_slots + size_map) + 2*size_staging + size_raw_w + tier_align;
 
     layers.resize(n_layer);
@@ -83,14 +83,14 @@ llama_kv_tier::llama_kv_tier(uint32_t kv_size, uint32_t n_slots, int64_t row_siz
             l.saved[s] = 0;
             l.free[s]  = (int32_t) (n_slots - 1 - s);
         }
-        l.base = (int64_t) i*kv_size*2*row_size;
+        l.base = (int64_t) i*kv_size*n_planes*row_size;
     }
     staging = base;
     raw     = staging + size_staging;
     raw_w   = raw     + size_staging;
     GGML_ASSERT(raw_w + size_raw_w <= (uint8_t *) ggml_backend_buffer_get_base(buf.get()) + host_size);
 
-    open_file((int64_t) n_layer*kv_size*2*row_size);
+    open_file((int64_t) n_layer*kv_size*n_planes*row_size);
 
     for (int i = 0; i < tier_threads; ++i) {
         threads.emplace_back([this] { reader(); });
@@ -281,11 +281,12 @@ void llama_kv_tier::writer() {
             }
             const layer & l = layers[batch[i].ikv];
             for (size_t k = i; k < j; ++k) {
-                memcpy(raw_w + 2*(k - i)*row_size,       l.slots + (int64_t) batch[k].slot*row_size,             row_size);
-                memcpy(raw_w + (2*(k - i) + 1)*row_size, l.slots + ((int64_t) n_slots + batch[k].slot)*row_size, row_size);
+                for (int p = 0; p < n_planes; ++p) {
+                    memcpy(raw_w + (n_planes*(k - i) + p)*row_size, l.slots + ((int64_t) p*n_slots + batch[k].slot)*row_size, row_size);
+                }
             }
-            const ssize_t want = (ssize_t) (2*(j - i)*row_size);
-            if (pwrite(file.fd, raw_w, want, l.base + (int64_t) batch[i].cell*2*row_size) != want) {
+            const ssize_t want = (ssize_t) (n_planes*(j - i)*row_size);
+            if (pwrite(file.fd, raw_w, want, l.base + (int64_t) batch[i].cell*n_planes*row_size) != want) {
                 GGML_ABORT("the KV cache file: %s", strerror(errno));
             }
             for (size_t k = i; k < j; ++k) {
@@ -364,7 +365,7 @@ void llama_kv_tier::load(layer & l, const std::vector<int32_t> & todo) {
         while (j < todo.size() && todo[j] == todo[j - 1] + 1 && j - i < 4) {
             j++;
         }
-        jobs.push_back({ l.base + (int64_t) todo[i]*2*row_size, (int32_t) iovs.size(), (int32_t) (2*(j - i)) });
+        jobs.push_back({ l.base + (int64_t) todo[i]*n_planes*row_size, (int32_t) iovs.size(), (int32_t) (n_planes*(j - i)) });
         for (size_t k = i; k < j; ++k) {
             const int32_t c = todo[k];
             const int32_t s = take_slot(l, true);
@@ -374,8 +375,9 @@ void llama_kv_tier::load(layer & l, const std::vector<int32_t> & todo) {
             l.saved[s].store(l.gen[s], std::memory_order_release); // the rows are the ones in the file
             l.pinned[s] = pass;
             l.ref[s]    = 1;
-            iovs.push_back({ l.slots + (int64_t) s*row_size,             (size_t) row_size });
-            iovs.push_back({ l.slots + ((int64_t) n_slots + s)*row_size, (size_t) row_size });
+            for (int p = 0; p < n_planes; ++p) {
+                iovs.push_back({ l.slots + ((int64_t) p*n_slots + s)*row_size, (size_t) row_size });
+            }
             if (l.n_off > 0) {
                 l.n_off--;
             }
@@ -520,6 +522,8 @@ bool llama_kv_tier::sched_copy(ggml_backend_t backend, const ggml_tensor * src, 
     }
 
     ggml_backend_synchronize(backend);
+    // what read the slots before is done: they can go, if saved
+    pass++;
 
     if (range) {
         stream(backend, l, node);
@@ -587,12 +591,13 @@ void llama_kv_tier::stream(ggml_backend_t backend, layer & l, const ggml_tensor 
         read_parts(l, first, parts);
         // K and V of the parts each in one piece, for the device
         for (const part & q : parts) {
-            for (int64_t k = 0; k < q.n; ++k) {
-                memcpy(staging + (q.at + k)*row_size,             raw + (2*(q.at + k))*row_size,     row_size);
-                memcpy(staging + (n_staging + q.at + k)*row_size, raw + (2*(q.at + k) + 1)*row_size, row_size);
+            for (int p = 0; p < n_planes; ++p) {
+                uint8_t * plane = staging + (p*n_staging + q.at)*row_size;
+                for (int64_t k = 0; k < q.n; ++k) {
+                    memcpy(plane + k*row_size, raw + (n_planes*(q.at + k) + p)*row_size, row_size);
+                }
+                ggml_backend_tensor_set_async(backend, dst, plane, p*node->nb[2] + q.i*row_size, q.n*row_size);
             }
-            ggml_backend_tensor_set_async(backend, dst, staging + q.at*row_size,               q.i*row_size,                q.n*row_size);
-            ggml_backend_tensor_set_async(backend, dst, staging + (n_staging + q.at)*row_size, node->nb[2] + q.i*row_size, q.n*row_size);
         }
         // the staging memory is used again
         ggml_backend_synchronize(backend);
@@ -610,8 +615,9 @@ void llama_kv_tier::stream(ggml_backend_t backend, layer & l, const ggml_tensor 
             while (j < n && l.map[first + j] < 0 && !used((uint32_t) (first + j))) {
                 j++;
             }
-            ggml_backend_tensor_memset(dst, 0, i*row_size,               (j - i)*row_size);
-            ggml_backend_tensor_memset(dst, 0, node->nb[2] + i*row_size, (j - i)*row_size);
+            for (int p = 0; p < n_planes; ++p) {
+                ggml_backend_tensor_memset(dst, 0, p*node->nb[2] + i*row_size, (j - i)*row_size);
+            }
             i = j;
             continue;
         }
@@ -639,8 +645,8 @@ void llama_kv_tier::read_parts(const layer & l, int64_t first, const std::vector
     jobs.clear();
     iovs.clear();
     for (const part & q : parts) {
-        jobs.push_back({ l.base + (first + q.i)*2*row_size, (int32_t) iovs.size(), 1 });
-        iovs.push_back({ raw + 2*q.at*row_size, (size_t) (2*q.n*row_size) });
+        jobs.push_back({ l.base + (first + q.i)*n_planes*row_size, (int32_t) iovs.size(), 1 });
+        iovs.push_back({ raw + n_planes*q.at*row_size, (size_t) (n_planes*q.n*row_size) });
     }
     run(jobs, false);
 }
@@ -649,8 +655,8 @@ void llama_kv_tier::write_parts(const layer & l, int64_t first, const std::vecto
     jobs.clear();
     iovs.clear();
     for (const part & q : parts) {
-        jobs.push_back({ l.base + (first + q.i)*2*row_size, (int32_t) iovs.size(), 1 });
-        iovs.push_back({ raw + 2*q.at*row_size, (size_t) (2*q.n*row_size) });
+        jobs.push_back({ l.base + (first + q.i)*n_planes*row_size, (int32_t) iovs.size(), 1 });
+        iovs.push_back({ raw + n_planes*q.at*row_size, (size_t) (n_planes*q.n*row_size) });
     }
     run(jobs, true);
 }
@@ -663,7 +669,7 @@ void llama_kv_tier::get_rows(uint32_t ikv, uint32_t cell, uint32_t n, bool is_v,
         read_parts(l, cell, parts);
         for (const part & q : parts) {
             for (int64_t k = 0; k < q.n; ++k) {
-                memcpy(dst + (q.i + k)*row_size, raw + (2*(q.at + k) + (is_v ? 1 : 0))*row_size, row_size);
+                memcpy(dst + (q.i + k)*row_size, raw + (n_planes*(q.at + k) + (is_v ? 1 : 0))*row_size, row_size);
             }
         }
         parts.clear();
@@ -704,7 +710,7 @@ void llama_kv_tier::set_rows(uint32_t ikv, uint32_t cell, uint32_t n, bool is_v,
         }
         for (const part & q : parts) {
             for (int64_t k = 0; k < q.n; ++k) {
-                memcpy(raw + (2*(q.at + k) + (is_v ? 1 : 0))*row_size, src + (q.i + k)*row_size, row_size);
+                memcpy(raw + (n_planes*(q.at + k) + (is_v ? 1 : 0))*row_size, src + (q.i + k)*row_size, row_size);
             }
             l.n_off += is_v ? 0 : q.n;
         }

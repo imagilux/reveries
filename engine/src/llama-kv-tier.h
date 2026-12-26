@@ -22,7 +22,8 @@
 class llama_kv_tier {
 public:
     // used: true if the cell holds a token
-    llama_kv_tier(uint32_t kv_size, uint32_t n_slots, int64_t row_size, uint32_t n_layer, ggml_backend_buffer_type_t buft,
+    // n_planes: K and V, or 1 where V is a part of K
+    llama_kv_tier(uint32_t kv_size, uint32_t n_slots, int64_t row_size, int n_planes, uint32_t n_layer, ggml_backend_buffer_type_t buft,
                   const std::string & dir, bool no_alloc, std::function<bool(uint32_t)> used);
     ~llama_kv_tier();
 
@@ -119,6 +120,7 @@ private:
     const uint32_t kv_size;
     const uint32_t n_slots;
     const int64_t  row_size;
+    const int      n_planes;
     ggml_backend_buffer_type_t buft;
     const std::string dir;
     const std::function<bool(uint32_t)> used;

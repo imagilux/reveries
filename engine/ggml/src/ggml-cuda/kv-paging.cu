@@ -70,9 +70,9 @@ bool ggml_cuda_kv_store_supported(const ggml_tensor * op) {
     const ggml_tensor * cells = op->src[2];
     const kv_rows       rows  = kv_rows_init(op);
 
-    return k != nullptr && v != nullptr && cells != nullptr && (op->src[3] == nullptr || kv_pool_supported(op->src[3], op->src[4])) &&
-        k->type == GGML_TYPE_F32 && v->type == GGML_TYPE_F32 && cells->type == GGML_TYPE_I64 &&
-        ggml_is_contiguous(k) && ggml_is_contiguous(v) && ggml_is_contiguous(cells) && ggml_are_same_shape(k, v) &&
+    return k != nullptr && cells != nullptr && (op->src[3] == nullptr || kv_pool_supported(op->src[3], op->src[4])) &&
+        (v == nullptr || (v->type == GGML_TYPE_F32 && ggml_is_contiguous(v) && ggml_are_same_shape(k, v))) &&
+        k->type == GGML_TYPE_F32 && cells->type == GGML_TYPE_I64 && ggml_is_contiguous(k) && ggml_is_contiguous(cells) &&
         k->ne[0] % 8 == 0 && rows.row_size == k->ne[0]*(int64_t) sizeof(half) && ggml_nelements(cells) == ggml_nrows(k) &&
         kv_rows_mapped(rows);
 }
@@ -81,7 +81,7 @@ bool ggml_cuda_kv_store_supported(const ggml_tensor * op) {
 static __global__ void kv_store_kernel(const float * k, const float * v, const int64_t * cells, char * host_k, char * host_v, const int32_t * rows_map, int32_t * map, int32_t * slots, const int64_t n, const int n_embd) {
     const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
     const int     n_vec = n_embd/8;
-    if (i >= 2*n*n_vec) {
+    if (i >= (v ? 2 : 1)*n*n_vec) {
         return;
     }
     const bool    is_v = i >= n*n_vec;
@@ -113,12 +113,12 @@ void ggml_cuda_kv_store(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * k    = dst->src[0];
     const ggml_tensor * v    = dst->src[1];
     const kv_rows       rows = kv_rows_init(dst);
-    GGML_ASSERT(rows.k != nullptr && rows.v != nullptr);
+    GGML_ASSERT(rows.k != nullptr && (v == nullptr || rows.v != nullptr));
 
     const int64_t n          = ggml_nrows(k);
-    const int64_t num_blocks = (2*n*(k->ne[0]/8) + KV_BLOCK_SIZE - 1)/KV_BLOCK_SIZE;
+    const int64_t num_blocks = ((v ? 2 : 1)*n*(k->ne[0]/8) + KV_BLOCK_SIZE - 1)/KV_BLOCK_SIZE;
     kv_store_kernel<<<num_blocks, KV_BLOCK_SIZE, 0, ctx.stream()>>>(
-        (const float *) k->data, (const float *) v->data, (const int64_t *) dst->src[2]->data, rows.k, rows.v, rows.map,
+        (const float *) k->data, v ? (const float *) v->data : nullptr, (const int64_t *) dst->src[2]->data, rows.k, rows.v, rows.map,
         dst->src[3] ? (int32_t *) dst->src[3]->data : nullptr, dst->src[3] ? (int32_t *) dst->src[4]->data : nullptr, n, (int) k->ne[0]);
 }
 
@@ -863,6 +863,25 @@ void ggml_cuda_kv_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     kv_mask_kernel<<<(n + 4*KV_BLOCK_SIZE - 1)/(4*KV_BLOCK_SIZE), KV_BLOCK_SIZE, 0, ctx.stream()>>>((const int32_t *) dst->src[0]->data, (half *) dst->data, n);
 }
 
+// list: the cells that a mask shows to each token, then -1
+
+// in fattn.cu
+void ggml_cuda_flash_attn_ext_compact_mask(
+        const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream);
+
+bool ggml_cuda_kv_list_supported(const ggml_tensor * op) {
+    const ggml_tensor * mask = op->src[0];
+    return mask != nullptr && mask->type == GGML_TYPE_F16 && op->type == GGML_TYPE_I32 && ggml_is_contiguous(op) &&
+        mask->nb[0] == sizeof(half) && mask->ne[2] == 1 && mask->ne[3] == 1 && op->ne[0] <= mask->ne[0] &&
+        ggml_nelements(op) >= (op->ne[0] + 1)*mask->ne[1]; // the counts are at the end
+}
+
+void ggml_cuda_kv_list(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * mask = dst->src[0];
+    int32_t * cells = (int32_t *) dst->data;
+    ggml_cuda_flash_attn_ext_compact_mask(mask, cells, cells + dst->ne[0]*mask->ne[1], (int) mask->ne[1], 1, (int) dst->ne[0], ctx.stream());
+}
+
 // load: copies the picked rows, K then V
 
 static int64_t kv_load_n_first(const ggml_tensor * op) {
@@ -874,7 +893,7 @@ static int64_t kv_load_n_first(const ggml_tensor * op) {
 bool ggml_cuda_kv_load_supported(const ggml_tensor * op) {
     const ggml_tensor * picks = op->src[1];
     const kv_rows       rows  = kv_rows_init(op);
-    return op->type == GGML_TYPE_F16 && ggml_is_contiguous(op) && op->ne[2] == 2 && op->ne[3] == 1 &&
+    return op->type == GGML_TYPE_F16 && ggml_is_contiguous(op) && op->ne[2] <= 2 && op->ne[3] == 1 &&
         rows.row_size == (int64_t) ggml_row_size(op->type, op->ne[0]) && rows.row_size % 16 == 0 &&
         (picks == nullptr ? kv_load_n_first(op) <= op->ne[1] :
             picks->type == GGML_TYPE_I32 && ggml_is_contiguous(picks) && ggml_nelements(picks) == op->ne[1]) &&
@@ -882,10 +901,10 @@ bool ggml_cuda_kv_load_supported(const ggml_tensor * op) {
 }
 
 // 16 bytes per thread keep the bus busy
-static __global__ void kv_load_kernel(const int32_t * picks, const int32_t * rows_map, const char * k, const char * v, int4 * dst, const int64_t n, const int64_t row_size) {
+static __global__ void kv_load_kernel(const int32_t * picks, const int32_t * rows_map, const char * k, const char * v, int4 * dst, const int64_t n, const int64_t row_size, const int n_planes) {
     const int64_t i     = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
     const int     n_vec = row_size/16;
-    if (i >= 2*n*n_vec) {
+    if (i >= n_planes*n*n_vec) {
         return;
     }
     const bool    is_v = i >= n*n_vec;
@@ -900,10 +919,10 @@ static __global__ void kv_load_kernel(const int32_t * picks, const int32_t * row
 }
 
 // a range via the map, the host copies rows without a slot
-static __global__ void kv_gather_kernel(const int32_t * rows_map, const char * k, const char * v, char * dst, const int64_t dst_v, const int64_t n, const int64_t row_size) {
+static __global__ void kv_gather_kernel(const int32_t * rows_map, const char * k, const char * v, char * dst, const int64_t dst_v, const int64_t n, const int64_t row_size, const int n_planes) {
     const int64_t i     = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
     const int     n_vec = row_size/16;
-    if (i >= 2*n*n_vec) {
+    if (i >= n_planes*n*n_vec) {
         return;
     }
     const bool    is_v = i >= n*n_vec;
@@ -918,17 +937,18 @@ static __global__ void kv_gather_kernel(const int32_t * rows_map, const char * k
 void ggml_cuda_kv_load(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * picks = dst->src[1];
     const kv_rows       rows  = kv_rows_init(dst);
-    GGML_ASSERT(rows.k != nullptr && rows.v != nullptr);
+    const int           n_planes = (int) dst->ne[2];
+    GGML_ASSERT(rows.k != nullptr && (n_planes == 1 || rows.v != nullptr));
 
     const int64_t n = picks != nullptr ? dst->ne[1] : kv_load_n_first(dst);
-    const int64_t num_blocks = (2*n*(rows.row_size/16) + KV_BLOCK_SIZE - 1)/KV_BLOCK_SIZE;
+    const int64_t num_blocks = (n_planes*n*(rows.row_size/16) + KV_BLOCK_SIZE - 1)/KV_BLOCK_SIZE;
     if (picks != nullptr) {
-        kv_load_kernel<<<num_blocks, KV_BLOCK_SIZE, 0, ctx.stream()>>>((const int32_t *) picks->data, rows.map, rows.k, rows.v, (int4 *) dst->data, n, rows.row_size);
+        kv_load_kernel<<<num_blocks, KV_BLOCK_SIZE, 0, ctx.stream()>>>((const int32_t *) picks->data, rows.map, rows.k, rows.v, (int4 *) dst->data, n, rows.row_size, n_planes);
         return;
     }
     if (rows.map != nullptr) {
         if (n > 0) {
-            kv_gather_kernel<<<num_blocks, KV_BLOCK_SIZE, 0, ctx.stream()>>>(rows.map, rows.k, rows.v, (char *) dst->data, (int64_t) dst->nb[2], n, rows.row_size);
+            kv_gather_kernel<<<num_blocks, KV_BLOCK_SIZE, 0, ctx.stream()>>>(rows.map, rows.k, rows.v, (char *) dst->data, (int64_t) dst->nb[2], n, rows.row_size, n_planes);
         }
         return;
     }
@@ -937,7 +957,9 @@ void ggml_cuda_kv_load(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     CUDA_CHECK(cudaPointerGetAttributes(&attr, rows.k));
     const auto kind = attr.type == cudaMemoryTypeHost ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice;
     CUDA_CHECK(cudaMemcpyAsync(dst->data,                        rows.k, n*rows.row_size, kind, ctx.stream()));
-    CUDA_CHECK(cudaMemcpyAsync((char *) dst->data + dst->nb[2], rows.v, n*rows.row_size, kind, ctx.stream()));
+    if (n_planes == 2) {
+        CUDA_CHECK(cudaMemcpyAsync((char *) dst->data + dst->nb[2], rows.v, n*rows.row_size, kind, ctx.stream()));
+    }
 }
 
 // assign: finds a slot of the pool for each pick
@@ -1062,17 +1084,17 @@ bool ggml_cuda_kv_fill_supported(const ggml_tensor * op) {
     const ggml_tensor * pool   = op->src[1];
     const kv_rows       rows   = kv_rows_init(op);
     return assign != nullptr && assign->type == GGML_TYPE_I32 && ggml_is_contiguous(assign) && assign->ne[1] % 3 == 1 &&
-        pool != nullptr && pool->type == GGML_TYPE_F16 && ggml_is_contiguous(pool) && pool->ne[2] == 2 && pool->ne[3] == 1 &&
+        pool != nullptr && pool->type == GGML_TYPE_F16 && ggml_is_contiguous(pool) && pool->ne[2] <= 2 && pool->ne[3] == 1 &&
         rows.row_size == (int64_t) ggml_row_size(pool->type, pool->ne[0]) && rows.row_size % 16 == 0 && kv_rows_mapped(rows);
 }
 
-static __global__ void kv_fill_kernel(const int32_t * fills, const int32_t * n_fills, const int32_t * rows_map, const char * k, const char * v, char * pool, const int64_t row_size, const int64_t pool_v) {
+static __global__ void kv_fill_kernel(const int32_t * fills, const int32_t * n_fills, const int32_t * rows_map, const char * k, const char * v, char * pool, const int64_t row_size, const int64_t pool_v, const int n_planes) {
     const int     n_vec = row_size/16;
-    const int64_t n     = (int64_t) *n_fills*2*n_vec;
+    const int64_t n     = (int64_t) *n_fills*n_planes*n_vec;
 #pragma unroll 4
     for (int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x*blockDim.x) {
-        const int64_t row  = i / (2*n_vec);
-        const int     col  = i % (2*n_vec); // K, then V
+        const int64_t row  = i / (n_planes*n_vec);
+        const int     col  = i % (n_planes*n_vec); // K, then V
         const int64_t cell = fills[2*row + 0];
         const int64_t slot = fills[2*row + 1];
         const int64_t at   = rows_map ? rows_map[cell] : cell;
@@ -1086,9 +1108,9 @@ static __global__ void kv_fill_kernel(const int32_t * fills, const int32_t * n_f
 void ggml_cuda_kv_fill(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * pool = dst->src[1];
     const kv_rows       rows = kv_rows_init(dst);
-    GGML_ASSERT(rows.k != nullptr && rows.v != nullptr);
+    GGML_ASSERT(rows.k != nullptr && (pool->ne[2] == 1 || rows.v != nullptr));
 
     const int64_t   n_picks = dst->ne[0]*((dst->ne[1] - 1)/3);
     const int32_t * fills   = (const int32_t *) dst->data + n_picks;
-    kv_fill_kernel<<<KV_FILL_BLOCKS, KV_BLOCK_SIZE, 0, ctx.stream()>>>(fills, fills + 2*n_picks, rows.map, rows.k, rows.v, (char *) pool->data, rows.row_size, (int64_t) pool->nb[2]);
+    kv_fill_kernel<<<KV_FILL_BLOCKS, KV_BLOCK_SIZE, 0, ctx.stream()>>>(fills, fills + 2*n_picks, rows.map, rows.k, rows.v, (char *) pool->data, rows.row_size, (int64_t) pool->nb[2], (int) pool->ne[2]);
 }

@@ -52,6 +52,8 @@ struct shape {
     uint32_t n_slots;
     uint32_t n_layer;
     int64_t  row_size;
+    int      n_planes = 2; // 1: V is a part of K
+    std::vector<bool> planes() const { return n_planes == 1 ? std::vector<bool>{ false } : std::vector<bool>{ false, true }; }
 };
 
 static std::string log_text;
@@ -93,7 +95,7 @@ struct runner {
     std::unique_ptr<llama_kv_tier> tier;
 
     runner(const shape & s, ggml_backend_t backend, ggml_backend_buffer_type_t buft, const std::string & dir) : s(s), backend(backend), version(s.kv_size, 0) {
-        tier = std::make_unique<llama_kv_tier>(s.kv_size, s.n_slots, s.row_size, s.n_layer, buft, dir, false, [this](uint32_t c) { return version[c] != 0; });
+        tier = std::make_unique<llama_kv_tier>(s.kv_size, s.n_slots, s.row_size, s.n_planes, s.n_layer, buft, dir, false, [this](uint32_t c) { return version[c] != 0; });
     }
 
     // what the row has to be
@@ -130,7 +132,7 @@ struct runner {
         tier->apply(cells, n_used);
         for (uint32_t il = 0; il < s.n_layer; ++il) {
             for (const uint32_t c : cells) {
-                for (const bool is_v : { false, true }) {
+                for (const bool is_v : s.planes()) {
                     uint8_t * p = const_cast<uint8_t *>(in_slot(il, c, is_v));
                     CHECK(p != nullptr, "%s: new cell %u has no slot", s.name, c);
                     if (p) {
@@ -181,7 +183,7 @@ struct runner {
         } else {
             data[rng() % n] = -1; // an empty place of a list
             ggml_tensor * args[] = { dst, in, dst };
-            node = ggml_custom_4d(ctx, GGML_TYPE_F16, s.row_size/2, n, 2, 1, args, 3, nullptr, 1, node_name);
+            node = ggml_custom_4d(ctx, GGML_TYPE_F16, s.row_size/2, n, s.n_planes, 1, args, 3, nullptr, 1, node_name);
         }
         ggml_cgraph * gf = ggml_new_graph(ctx);
         ggml_build_forward_expand(gf, node);
@@ -192,7 +194,7 @@ struct runner {
             if (!pool && data[i] < 0) {
                 continue;
             }
-            for (const bool is_v : { false, true }) {
+            for (const bool is_v : s.planes()) {
                 const uint8_t * p = in_slot(il, (uint32_t) cells[i], is_v);
                 CHECK(p != nullptr && same(il, (uint32_t) cells[i], is_v, p), "%s: layer %u, picked cell %d, %s: %s", s.name, il, cells[i], is_v ? "V" : "K", p ? "wrong row" : "no slot");
             }
@@ -206,7 +208,7 @@ struct runner {
         ggml_context * ctx = ctx_ptr.get();
         ggml_tensor * dst    = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
         ggml_tensor * args[] = { dst, nullptr, dst };
-        ggml_tensor * node   = ggml_custom_4d(ctx, GGML_TYPE_F16, s.row_size/2, n + 3, 2, 1, args, 3, nullptr, 1, node_name);
+        ggml_tensor * node   = ggml_custom_4d(ctx, GGML_TYPE_F16, s.row_size/2, n + 3, s.n_planes, 1, args, 3, nullptr, 1, node_name);
         const int64_t p[3]   = { (intptr_t) tier->slots(il), (intptr_t) (tier->map(il) + first), s.row_size | ((int64_t) s.n_slots << 32) };
         const int64_t n_rows = n;
         memcpy(&node->op_params[GGML_INTERNAL_OP_PARAMS],     p,       sizeof(p));
@@ -223,7 +225,7 @@ struct runner {
             const uint32_t c     = first + i;
             const bool     ours  = i < n && tier->map(il)[c] < 0;
             const uint8_t  plain = ours ? 0 : 0x7b; // no token, or not our row
-            for (const bool is_v : { false, true }) {
+            for (const bool is_v : s.planes()) {
                 const uint8_t * r = got.data() + (is_v ? node->nb[2] : 0) + i*s.row_size;
                 const bool ok = ours && version[c] != 0 ? same(il, c, is_v, r) : std::all_of(r, r + s.row_size, [&](uint8_t b) { return b == plain; });
                 CHECK(ok, "%s: layer %u, cell %u of a range, %s", s.name, il, c, is_v ? "V" : "K");
@@ -235,7 +237,7 @@ struct runner {
     void check_rows(uint32_t first, uint32_t n) {
         std::vector<uint8_t> got(n*s.row_size);
         for (uint32_t il = 0; il < s.n_layer; ++il) {
-            for (const bool is_v : { false, true }) {
+            for (const bool is_v : s.planes()) {
                 tier->get_rows(il, first, n, is_v, got.data());
                 for (uint32_t i = 0; i < n; ++i) {
                     CHECK(version[first + i] == 0 || same(il, first + i, is_v, got.data() + i*s.row_size), "%s: layer %u, saved cell %u, %s", s.name, il, first + i, is_v ? "V" : "K");
@@ -253,7 +255,7 @@ struct runner {
         hold(cells);
         tier->apply(cells, n_used, true);
         std::vector<uint8_t> data(n*s.row_size);
-        for (const bool is_v : { false, true }) {
+        for (const bool is_v : s.planes()) {
             for (uint32_t il = 0; il < s.n_layer; ++il) {
                 for (uint32_t i = 0; i < n; ++i) {
                     row(il, first + i, is_v, data.data() + i*s.row_size);
@@ -296,6 +298,16 @@ static void test_rows(const shape & s, ggml_backend_t backend, ggml_backend_buff
     r.check_rows(0, s.kv_size);
     r.range(0, n_long/3, s.kv_size - n_long/3 - 3);
     r.range(s.n_layer - 1, 0, 1);
+
+    // two nodes of one pass, as of two layers with one KV cache:
+    // the rows of each fit into the slots, but not of both
+    for (int i = 0; i < 4; ++i) {
+        std::vector<int32_t> cells(s.n_slots/4*3);
+        for (uint32_t k = 0; k < cells.size(); ++k) {
+            cells[k] = (int32_t) (i%2*s.n_slots + k);
+        }
+        r.pick(0, cells, i >= 2);
+    }
 
     // batches as large as they can be: the slots wait for the file
     for (int i = 0; i < 12; ++i) {
@@ -351,12 +363,12 @@ static void test_memory(const shape & s, ggml_backend_buffer_type_t buft, const 
     const auto used = [](uint32_t) { return false; };
     size_t planned;
     {
-        llama_kv_tier plan(s.kv_size, s.n_slots, s.row_size, s.n_layer, buft, dir, true, used);
+        llama_kv_tier plan(s.kv_size, s.n_slots, s.row_size, s.n_planes, s.n_layer, buft, dir, true, used);
         planned = plan.get_host_size();
         CHECK(plan.get_buffer() == nullptr, "%s: a plan takes memory", s.name);
     }
     const size_t before = heap();
-    llama_kv_tier tier(s.kv_size, s.n_slots, s.row_size, s.n_layer, buft, dir, false, used);
+    llama_kv_tier tier(s.kv_size, s.n_slots, s.row_size, s.n_planes, s.n_layer, buft, dir, false, used);
     const size_t grown = heap() - before;
     // slot lists, 21 bytes per slot
     const size_t lists = 32ull*s.n_layer*s.n_slots + MiB;
@@ -372,7 +384,7 @@ static void test_error(const shape & s, ggml_backend_buffer_type_t buft, const s
     const size_t n_open  = n_files();
     std::string  what    = "no error";
     try {
-        llama_kv_tier tier(s.kv_size, s.n_slots, s.row_size, s.n_layer, buft, dir, false, [](uint32_t) { return false; });
+        llama_kv_tier tier(s.kv_size, s.n_slots, s.row_size, s.n_planes, s.n_layer, buft, dir, false, [](uint32_t) { return false; });
     } catch (const std::exception & e) {
         what = e.what();
     }
@@ -416,6 +428,8 @@ int main(int argc, char ** argv) {
         { "512-byte rows",   20000, 1500, 2,  512 },
         { "1000-byte rows",   9000,  700, 2, 1000 },
         { "few slots",        3000,  260, 1, 2048 },
+        { "K only",           9000,  700, 2, 1152, 1 },
+        { "K only, 1 KiB",    6000,  640, 3, 1024, 1 },
     };
     const auto all = [&](ggml_backend_t backend, ggml_backend_buffer_type_t buft, const char * name) {
         printf("testing %s, files in %s\n", name, dir.c_str());

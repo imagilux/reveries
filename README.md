@@ -14,7 +14,7 @@ Example: Mistral 5 Nano (53 GB) on an RX 9070 XT (16 GB) writes 59 tokens per se
 - **Weight streaming:** the experts stay in RAM or partly on the SSD, and the GPU caches the ones used most (`expert-ram`, `expert-heat`).
 - **Predictive expert prefetching:** missing experts are copied while the GPU computes, as soon as they are known or guessed, and the next layer's experts while a prompt is read (`prefetch-token`, `prefetch-prompt`).
 - **Cache-aware routing:** experts already on the GPU are preferred, off by default because the answers change (`cache-routing=N%`). With `auto:N%` the trial chooses how much, up to your limit.
-- **KV indexed paging (like [MFlashKV](https://github.com/MiniMax-AI/MFlashKV) but generic):** the index stays on the GPU and only the KV entries that a token picks are loaded from RAM, so far for the Mistral 5 Nano and Qwen4 model types (`kv-paging`, `kv-pool`).
+- **KV indexed paging (like [MFlashKV](https://github.com/MiniMax-AI/MFlashKV) but generic):** the index stays on the GPU and only the KV entries that a token picks are loaded from RAM (`kv-paging`, `kv-pool`). It works for 10 of the 13 model types with such an index: tested with Mistral 5 Nano and Qwen4, and with tiny test models for DeepSeek V3.2, GLM 5, Kimi K3.1, Hy4, Mistral Large 4 and dots3.note.
 - **KV entries on the SSD** for chats longer than the RAM holds (`kv-ram`, `kv-dir`).
 - **One RAM limit** for the experts and the KV cache together (`ram-max`).
 - **Hardware discovery:** sizes are picked at the start from the GPU, its link, the RAM and the model, with fallbacks and warnings.

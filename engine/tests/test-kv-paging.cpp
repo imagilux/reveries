@@ -410,8 +410,9 @@ static void run_beside(ggml_backend_t backend, int64_t n_kv) {
 }
 
 // every pick has to find its row in the pool
-static void run_pool(ggml_backend_t backend, int64_t n_kv, int64_t n_tokens, int64_t n_top, int64_t n_slots, int n_pass, float overlap) {
-    const int64_t n_embd = 256;
+// n_planes = 1: V is a part of K, only K has rows
+static void run_pool(ggml_backend_t backend, int64_t n_kv, int64_t n_tokens, int64_t n_top, int64_t n_slots, int n_pass, float overlap, int n_planes = 2) {
+    const int64_t n_embd = n_planes == 1 ? 576 : 256;
     const std::string name = "pool: n_kv=" + std::to_string(n_kv) + " n_tokens=" + std::to_string(n_tokens) + " n_top=" + std::to_string(n_top) + " n_slots=" + std::to_string(n_slots) + " overlap=" + std::to_string(overlap).substr(0, 4);
     ggml_backend_buffer_ptr host(ggml_backend_buft_alloc_buffer(ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backend)), 2*n_kv*n_embd*sizeof(ggml_fp16_t)));
     ggml_fp16_t * host_k = (ggml_fp16_t *) ggml_backend_buffer_get_base(host.get());
@@ -427,11 +428,11 @@ static void run_pool(ggml_backend_t backend, int64_t n_kv, int64_t n_tokens, int
     ggml_tensor * vc    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
     ggml_tensor * cell  = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_tokens);
     ggml_tensor * picks = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_top, n_tokens);
-    ggml_tensor * pool  = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, n_embd, n_slots, 2);
+    ggml_tensor * pool  = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, n_embd, n_slots, n_planes);
     ggml_tensor * map   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_kv);
     ggml_tensor * slots = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 2*n_slots + 1);
-    const int64_t rows_params[3] = { (intptr_t) host_k, (intptr_t) (host_k + n_kv*n_embd), n_embd*(int64_t) sizeof(ggml_fp16_t) };
-    ggml_tensor * a_store[] = { kc, vc, cell, map, slots };
+    const int64_t rows_params[3] = { (intptr_t) host_k, n_planes == 1 ? 0 : (intptr_t) (host_k + n_kv*n_embd), n_embd*(int64_t) sizeof(ggml_fp16_t) };
+    ggml_tensor * a_store[] = { kc, n_planes == 1 ? nullptr : vc, cell, map, slots };
     ggml_tensor * stored = ggml_custom_4d(ctx, GGML_TYPE_I32, 1, 1, 1, 1, a_store, 5, nullptr, 1, const_cast<char *>("ggml_internal_kv_store"));
     memcpy(&stored->op_params[GGML_INTERNAL_OP_PARAMS], rows_params, sizeof(rows_params));
     ggml_tensor * a_assign[] = { stored, picks, map, slots };
@@ -452,7 +453,7 @@ static void run_pool(ggml_backend_t backend, int64_t n_kv, int64_t n_tokens, int
     ggml_backend_tensor_memset(slots, 0, n_slots*4, (n_slots + 1)*4);
 
     std::vector<int32_t> d_picks(n_top*n_tokens, -1), d_res(ggml_nelements(assign)), d_map(n_kv), d_slots(2*n_slots + 1);
-    std::vector<ggml_fp16_t> d_pool(2*n_slots*n_embd);
+    std::vector<ggml_fp16_t> d_pool(n_planes*n_slots*n_embd);
     std::vector<float> rows(n_embd*n_tokens);
     int64_t n_miss = 0, n_all = 0;
     bool rows_ok = true, state_ok = true;
@@ -511,7 +512,7 @@ static void run_pool(ggml_backend_t backend, int64_t n_kv, int64_t n_tokens, int
             }
             rows_ok = s >= 0 && s < n_slots && d_slots[s] == c && d_map[c] == s &&
                 memcmp(d_pool.data() + s*n_embd,             host_k + c*n_embd,          n_embd*2) == 0 &&
-                memcmp(d_pool.data() + (n_slots + s)*n_embd, host_k + (n_kv + c)*n_embd, n_embd*2) == 0;
+                (n_planes == 1 || memcmp(d_pool.data() + (n_slots + s)*n_embd, host_k + (n_kv + c)*n_embd, n_embd*2) == 0);
         }
         int64_t n_map = 0, n_slot = 0;
         for (int64_t c = 0; c < n_kv; ++c) {
@@ -532,10 +533,51 @@ static void run_pool(ggml_backend_t backend, int64_t n_kv, int64_t n_tokens, int
     printf("%s: %.0f%% of the picks loaded\n", name.c_str(), 100.0*n_miss/n_all);
 }
 
+// the list of the cells that a mask shows
+static void run_list(ggml_backend_t backend, int64_t n_kv, int64_t n_tokens, int64_t n_top) {
+    const std::string name = "list: n_kv=" + std::to_string(n_kv) + " n_tokens=" + std::to_string(n_tokens) + " n_top=" + std::to_string(n_top);
+    ggml_init_params ip = { 8*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+    ggml_context_ptr ctx_ptr(ggml_init(ip));
+    ggml_context * ctx = ctx_ptr.get();
+    ggml_tensor * mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_kv, n_tokens);
+    ggml_tensor * list = ggml_custom_4d(ctx, GGML_TYPE_I32, n_top, n_tokens + (n_tokens + n_top - 1)/n_top, 1, 1, &mask, 1, nullptr, 1, const_cast<char *>("ggml_internal_kv_list"));
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, list);
+    if (!ggml_backend_supports_op(backend, list)) {
+        check(false, "not supported", name);
+        return;
+    }
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx, backend));
+
+    // token t sees t % 4 quarters of n_top cells, or all of them
+    std::mt19937 rng((uint32_t) (n_kv + n_top));
+    std::vector<ggml_fp16_t> d_mask(n_kv*n_tokens, ggml_fp32_to_fp16(-INFINITY));
+    std::vector<int32_t> want(n_top*n_tokens, -1), cells(n_kv);
+    std::iota(cells.begin(), cells.end(), 0);
+    for (int64_t t = 0; t < n_tokens; ++t) {
+        const int64_t n = t % 5 == 0 ? n_top : n_top*(t % 5 - 1)/4;
+        std::shuffle(cells.begin(), cells.end(), rng);
+        std::copy(cells.begin(), cells.begin() + n, want.begin() + t*n_top);
+        std::sort(want.begin() + t*n_top, want.begin() + t*n_top + n);
+        for (int64_t i = 0; i < n; ++i) {
+            d_mask[t*n_kv + cells[i]] = 0;
+        }
+    }
+    ggml_backend_tensor_set(mask, d_mask.data(), 0, ggml_nbytes(mask));
+    if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
+        check(false, "compute failed", name);
+        return;
+    }
+    std::vector<int32_t> got(n_top*n_tokens);
+    ggml_backend_tensor_get(list, got.data(), 0, got.size()*sizeof(int32_t));
+    check(got == want, "other cells", name);
+}
+
 // K and V in host slots found through a map:
 // store, load of picks, load of a range, pool fill
-static void run_map(ggml_backend_t backend, int64_t n_kv, int64_t n_slots, int64_t n_tokens, int64_t n_top) {
-    const int64_t n_embd = 256, row = n_embd*(int64_t) sizeof(ggml_fp16_t), n_pool = 8192;
+static void run_map(ggml_backend_t backend, int64_t n_kv, int64_t n_slots, int64_t n_tokens, int64_t n_top, int n_planes = 2) {
+    const int64_t n_embd = n_planes == 1 ? 576 : 256, row = n_embd*(int64_t) sizeof(ggml_fp16_t), n_pool = 8192;
+    const std::vector<bool> planes = n_planes == 1 ? std::vector<bool>{ false } : std::vector<bool>{ false, true };
     const std::string name = "map: n_kv=" + std::to_string(n_kv) + " n_slots=" + std::to_string(n_slots) + " n_tokens=" + std::to_string(n_tokens) + " n_top=" + std::to_string(n_top);
     ggml_backend_buffer_ptr host(ggml_backend_buft_alloc_buffer(ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backend)), 2*n_slots*row + n_kv*sizeof(int32_t)));
     uint8_t * slots = (uint8_t *) ggml_backend_buffer_get_base(host.get());
@@ -573,19 +615,19 @@ static void run_map(ggml_backend_t backend, int64_t n_kv, int64_t n_slots, int64
     ggml_tensor * vc    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
     ggml_tensor * cell  = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_tokens);
     ggml_tensor * picks = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_top, n_tokens);
-    ggml_tensor * pool  = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, n_embd, n_pool, 2);
+    ggml_tensor * pool  = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, n_embd, n_pool, n_planes);
     ggml_tensor * pmap  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_kv);
     ggml_tensor * pslot = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 2*n_pool + 1);
     const int64_t params[3]     = { (intptr_t) slots, (intptr_t) map, row | (n_slots << 32) };
     const int64_t params_rng[3] = { (intptr_t) slots, (intptr_t) (map + first), row | (n_slots << 32) };
 
-    ggml_tensor * a_store[] = { kc, vc, cell };
+    ggml_tensor * a_store[] = { kc, n_planes == 1 ? nullptr : vc, cell };
     ggml_tensor * stored = ggml_custom_4d(ctx, GGML_TYPE_I32, 1, 1, 1, 1, a_store, 3, nullptr, 1, const_cast<char *>("ggml_internal_kv_store"));
     memcpy(&stored->op_params[GGML_INTERNAL_OP_PARAMS], params, sizeof(params));
     ggml_tensor * a_load[] = { stored, picks };
-    ggml_tensor * loaded = ggml_custom_4d(ctx, GGML_TYPE_F16, n_embd, n_top*n_tokens, 2, 1, a_load, 2, nullptr, 1, const_cast<char *>("ggml_internal_kv_load"));
+    ggml_tensor * loaded = ggml_custom_4d(ctx, GGML_TYPE_F16, n_embd, n_top*n_tokens, n_planes, 1, a_load, 2, nullptr, 1, const_cast<char *>("ggml_internal_kv_load"));
     memcpy(&loaded->op_params[GGML_INTERNAL_OP_PARAMS], params, sizeof(params));
-    ggml_tensor * ranged = ggml_custom_4d(ctx, GGML_TYPE_F16, n_embd, n_rng + 256, 2, 1, &loaded, 1, nullptr, 1, const_cast<char *>("ggml_internal_kv_load"));
+    ggml_tensor * ranged = ggml_custom_4d(ctx, GGML_TYPE_F16, n_embd, n_rng + 256, n_planes, 1, &loaded, 1, nullptr, 1, const_cast<char *>("ggml_internal_kv_load"));
     memcpy(&ranged->op_params[GGML_INTERNAL_OP_PARAMS], params_rng, sizeof(params_rng));
     memcpy(&ranged->op_params[GGML_INTERNAL_OP_PARAMS + 6], &n_rng, sizeof(n_rng));
     ggml_tensor * a_assign[] = { ranged, picks, pmap, pslot };
@@ -644,7 +686,7 @@ static void run_map(ggml_backend_t backend, int64_t n_kv, int64_t n_slots, int64
     bool store_ok = true, load_ok = true, range_ok = true, fill_ok = true;
     for (int64_t t = 0; t < n_tokens; ++t) {
         const int64_t s = map[d_cell[t]];
-        for (bool is_v : { false, true }) {
+        for (bool is_v : planes) {
             expect(d_cell[t], is_v, want);
             store_ok &= memcmp(slots + ((is_v ? n_slots : 0) + s)*row, want.data(), row) == 0;
         }
@@ -657,7 +699,7 @@ static void run_map(ggml_backend_t backend, int64_t n_kv, int64_t n_slots, int64
     ggml_backend_tensor_get(fill,   d_fill.data(),   0, ggml_nbytes(fill));
     const int64_t n_picks = n_top*n_tokens;
     for (int64_t i = 0; i < n_picks; ++i) {
-        for (bool is_v : { false, true }) {
+        for (bool is_v : planes) {
             const ggml_fp16_t * got = d_loaded.data() + ((is_v ? n_picks : 0) + i)*n_embd;
             if (d_picks[i] < 0) {
                 for (int64_t j = 0; j < n_embd; ++j) load_ok &= got[j] == 0;
@@ -671,7 +713,7 @@ static void run_map(ggml_backend_t backend, int64_t n_kv, int64_t n_slots, int64
     }
     const int64_t n_alloc = n_rng + 256;
     for (int64_t i = 0; i < n_rng; ++i) {
-        for (bool is_v : { false, true }) {
+        for (bool is_v : planes) {
             const ggml_fp16_t * got = d_ranged.data() + ((is_v ? n_alloc : 0) + i)*n_embd;
             if (map[first + i] < 0) {
                 const uint8_t * b = (const uint8_t *) got;
@@ -903,6 +945,8 @@ int main(int argc, char ** argv) {
             run_pool(backend.get(),  2304, n_tokens, 2048, 4096, 60, 0.90f);
             run_pool(backend.get(),   512, n_tokens,  256,  512, 60, 0.50f);
             run_pool(backend.get(), 65536, n_tokens, 2048, 8192, 400, 0.95f); // ages beyond the limit of the statistics
+            run_pool(backend.get(), 65536, n_tokens, 2048, 8192, 60, 0.60f, 1);
+            run_pool(backend.get(),   512, n_tokens,  256,  512, 60, 0.50f, 1);
         }
         for (int64_t n_kv : { 1024, 8192, 65536 }) { // other chats in the first cells
             for (int64_t n_tokens : { 1, 2, 33, 500 }) {
@@ -925,6 +969,16 @@ int main(int argc, char ** argv) {
             run_map(backend.get(), 65536,  16384, n_tokens, 2048);
             run_map(backend.get(), 262144, 98304, n_tokens, 2048);
             run_map(backend.get(), 4096,   3072,  n_tokens, 1024);
+            run_map(backend.get(), 65536,  16384, n_tokens, 2048, 1);
+            run_map(backend.get(), 4096,   3072,  n_tokens, 1024, 1);
+        }
+        for (int64_t n_kv : { 256, 2304, 65536, 262144 }) {
+            for (int64_t n_tokens : { 1, 2, 7, 32 }) {
+                if (mine()) {
+                    run_list(backend.get(), n_kv, n_tokens, std::min<int64_t>(n_kv, 2048));
+                    run_list(backend.get(), n_kv, n_tokens, 8);
+                }
+            }
         }
         run(backend.get(), { 8192,  33, 33, 4, 0.05f, false, true  }); // fewer visible cells than picks
         run(backend.get(), { 65536, 33, 33, 4, 0.02f, false, true  });
