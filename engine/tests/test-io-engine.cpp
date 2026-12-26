@@ -2,8 +2,10 @@
 
 #include "common.h"
 #include "io-engine.h"
+#include "short-list.h"
 
 #include <algorithm>
+#include <array>
 #include <cinttypes>
 #include <cmath>
 #include <cstdio>
@@ -45,7 +47,7 @@ static void test_options() {
         CHECK(!io.reveries && io.warnings.empty(), "genesis");
         CHECK(common_io_engine_str(io) == "genesis", "%s", common_io_engine_str(io).c_str());
         const auto p = common_io_engine_to_llama(io);
-        CHECK(!p.reveries && p.kv_paging == 0 && !p.prefetch_token && !p.prefetch_guess && !p.prefetch_prompt && !p.lookup_device && p.cache_routing == 0.0f && p.expert_ram == 0 && !p.gemv && !p.gemm && !p.fuse, "genesis switches nothing on");
+        CHECK(!p.reveries && p.kv_paging == 0 && !p.prefetch_token && !p.prefetch_guess && !p.prefetch_prompt && !p.lookup_device && p.cache_routing == 0.0f && p.expert_ram == 0 && !p.gemv && !p.gemm && !p.fuse && !p.replay, "genesis switches nothing on");
     }
     {
         const auto io = common_io_engine_parse("reveries");
@@ -55,6 +57,8 @@ static void test_options() {
         CHECK(io.cpu_share == COMMON_IO_AUTO, "cpu-share=auto");
         CHECK(io.ram_lock == COMMON_IO_AUTO && !common_io_engine_to_llama(io).ram_lock, "ram-lock=auto waits for the plan");
         CHECK(io.fuse == COMMON_IO_AUTO && common_io_engine_to_llama(io).fuse, "fuse=auto fuses");
+        CHECK(io.replay == COMMON_IO_AUTO && common_io_engine_to_llama(io).replay, "replay=auto asks the GPU");
+        CHECK(io.short_list == COMMON_IO_AUTO, "short-list=auto");
         CHECK(common_io_engine_str(io) == "reveries", "%s", common_io_engine_str(io).c_str());
     }
     {
@@ -65,7 +69,7 @@ static void test_options() {
     }
     {
         // spaces and line breaks, e.g. from a folded yaml text
-        const auto io = common_io_engine_parse(" Reveries ,\n  kv-paging=on, prefetch_token=off ,prefetch-prompt=true,kv-pool=4096, expert-ram=32G,expert-heat=/state/uses,lookup=cpu, gemv=off, gemm=off, ram-lock=off, fuse=off, cpu-share=on,");
+        const auto io = common_io_engine_parse(" Reveries ,\n  kv-paging=on, prefetch_token=off ,prefetch-prompt=true,kv-pool=4096, expert-ram=32G,expert-heat=/state/uses,lookup=cpu, gemv=off, gemm=off, ram-lock=off, fuse=off, replay=off, short-list=off, cpu-share=on,");
         CHECK(io.reveries && io.warnings.empty(), "%s", join(io.warnings).c_str());
         CHECK(io.kv_paging == COMMON_IO_ON && io.prefetch_token == COMMON_IO_OFF && io.prefetch_prompt == COMMON_IO_ON && io.lookup_gpu == COMMON_IO_OFF && io.gemv == COMMON_IO_OFF, "switches");
         CHECK(io.kv_pool == 4096 && io.expert_ram == 32*GiB && io.expert_heat == "/state/uses", "values");
@@ -79,6 +83,8 @@ static void test_options() {
         CHECK(io.cpu_share == COMMON_IO_ON, "cpu-share=on");
         CHECK(io.ram_lock == COMMON_IO_OFF && !p.ram_lock, "ram-lock=off");
         CHECK(io.fuse == COMMON_IO_OFF && !p.fuse, "fuse=off");
+        CHECK(io.replay == COMMON_IO_OFF && !p.replay, "replay=off");
+        CHECK(io.short_list == COMMON_IO_OFF, "short-list=off");
     }
     {
         auto io = common_io_engine_parse("reveries,kv-ram=4G,kv-dir=/data/kv");
@@ -170,7 +176,7 @@ static void test_options() {
     // mistakes give a warning, the default stays
     for (const char * bad : { "kv-paging=maybe", "kv-paging=2", "kv-paging=", "kv-pool=-1", "kv-pool=many", "kv-pool=99999", "kv-pool=", "expert-ram=0", "expert-ram=lots", "expert-ram=-5G", "expert-ram=32X", "expert-ram=", "expert-ram=nan",
             "expert-heat=", "lookup=tpu", "prefetch-token=ja", "kv-pageing=on", "expert-ram", "expert-heat", "=on", "=",
-            "gemv=fast", "gemv=", "gemm=fast", "gemm=", "cpu-share=half", "cpu-share=", "ram-lock=sometimes", "ram-lock=", "fuse=more", "fuse=", "cache-routing", "cache-routing=", "cache-routing=-5%", "cache-routing=150%", "cache-routing=auto", "cache-routing=auto:", "cache-routing=auto:0%", "cache-routing=auto:-5%", "cache-routing=auto:lots", "cache-routing=auto:200%", "cache-routing=lots", "cache-routing=10x", "cache-routing=on",
+            "gemv=fast", "gemv=", "gemm=fast", "gemm=", "cpu-share=half", "cpu-share=", "ram-lock=sometimes", "ram-lock=", "fuse=more", "fuse=", "replay=fast", "replay=", "short-list=2", "short-list=", "cache-routing", "cache-routing=", "cache-routing=-5%", "cache-routing=150%", "cache-routing=auto", "cache-routing=auto:", "cache-routing=auto:0%", "cache-routing=auto:-5%", "cache-routing=auto:lots", "cache-routing=auto:200%", "cache-routing=lots", "cache-routing=10x", "cache-routing=on",
             "draft-vocab=some", "draft-vocab=", "draft-pass=two", "draft-depth=3", "draft-depth=", "draft-copy=31", "draft-copy=100", "draft-copy=-2", "draft-copy=lots", "draft-copy=",
             "ram-max=lots", "ram-max=0", "ram-max=-1G", "ram-max=", "ram-max" }) {
         const auto io = common_io_engine_parse(std::string("reveries,") + bad);
@@ -194,6 +200,74 @@ static void test_options() {
     }
     CHECK(common_io_engine_help().find("kv-paging=auto|on|off") != std::string::npos, "help");
     CHECK(common_io_engine_help().find("cache-routing=off|N%|auto:N%") != std::string::npos, "help of cache-routing");
+}
+
+// the short list and the whole one give a sampler the same words
+static void test_short_list() {
+    common_params_sampling standard;
+    CHECK(common_short_list_init(standard, false).top_k == 0, "off without the option");
+    standard.short_list = true;
+    CHECK(common_short_list_init(standard, false).top_k == standard.top_k, "top-k is the first one that acts");
+    CHECK(common_short_list_init(standard, true).top_k == 0, "a bias needs all words");
+    common_params_sampling p = standard;
+    p.penalty_repeat = 1.1f;
+    CHECK(common_short_list_init(p, false).top_k == 0, "a penalty needs all words");
+    p = standard;
+    p.mirostat = 2;
+    CHECK(common_short_list_init(p, false).top_k == 0, "mirostat needs all words");
+    p = standard;
+    p.top_k = 0;
+    CHECK(common_short_list_init(p, false).min_p == 0.0f, "top-p before min-p needs all words");
+    p.top_p = 1.0f;
+    CHECK(common_short_list_init(p, false).min_p == p.min_p && common_short_list_init(p, false).top_k == 0, "min-p is the first one that acts");
+    p.min_keep = 2;
+    CHECK(common_short_list_init(p, false).min_p == 0.0f, "min-keep needs all words");
+
+    std::mt19937 rng(7);
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    int n_short = 0;
+    int n_whole = 0;
+    for (int i = 0; i < 1200; ++i) {
+        const int n_vocab = std::array<int, 7> { 1, 31, 45, 1000, 1024, 32771, 131072 }[i % 7];
+        std::vector<float> logits(n_vocab);
+        const float scale = i % 3 == 0 ? 0.5f : 4.0f;
+        for (float & x : logits) {
+            x = scale*normal(rng);
+            if (i % 5 == 1) {
+                x = std::round(x*64.0f)/64.0f; // some are equal
+            }
+            if (i % 5 == 2 && rng() % 3 != 0) {
+                x = -INFINITY;
+            }
+        }
+        common_short_list cut;
+        if (i % 2 == 0) {
+            cut.top_k = std::array<int, 6> { 1, 2, 20, 40, 64, 1000 }[rng() % 6];
+        } else {
+            cut.min_p = std::array<float, 4> { 0.005f, 0.05f, 0.5f, 0.99f }[rng() % 4];
+        }
+        std::vector<llama_token_data> a, b;
+        for (int id = 0; id < n_vocab; ++id) {
+            a.push_back({ id, logits[id], 0.0f });
+        }
+        llama_sampler * sampler = cut.top_k > 0 ? llama_sampler_init_top_k(cut.top_k) : llama_sampler_init_min_p(cut.min_p, 1);
+        llama_token_data_array whole = { a.data(), a.size(), -1, false };
+        llama_sampler_apply(sampler, &whole);
+        if (common_short_list_fill(cut, logits.data(), n_vocab, b)) {
+            llama_token_data_array list = { b.data(), b.size(), -1, cut.top_k > 0 };
+            llama_sampler_apply(sampler, &list);
+            bool same = list.size == whole.size && list.sorted == whole.sorted;
+            for (size_t j = 0; same && j < list.size; ++j) {
+                same = list.data[j].id == whole.data[j].id && list.data[j].logit == whole.data[j].logit;
+            }
+            CHECK(same, "list %d: %d words, top-k %d, min-p %g: %d and %d words left", i, n_vocab, cut.top_k, cut.min_p, (int) list.size, (int) whole.size);
+            n_short++;
+        } else {
+            n_whole++;
+        }
+        llama_sampler_free(sampler);
+    }
+    CHECK(n_short > 800 && n_whole > 50, "%d short lists, %d whole ones", n_short, n_whole);
 }
 
 // the speed that counts is the one that lasts
@@ -892,6 +966,7 @@ static void test_settle() {
 
 int main() {
     test_options();
+    test_short_list();
     test_second_gpu();
     test_link();
     test_known();

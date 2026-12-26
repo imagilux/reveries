@@ -4,7 +4,7 @@
 cd "$(dirname "$0")/../build/bin" || exit 1
 LOGS=$(mktemp -d)
 export LOGS
-ours="--dev-params reveries,gemv,gemm,fuse"
+ours="--dev-params reveries,gemv,gemm,fuse,replay"
 {
     echo "llama-archs-genesis   test-llama-archs --io-engine genesis"
     echo "llama-archs-reveries  test-llama-archs --io-engine reveries"
@@ -12,6 +12,7 @@ ours="--dev-params reveries,gemv,gemm,fuse"
     echo "mul-mat-id-q5-to-q8   test-backend-ops test -b ROCm0 $ours -o MUL_MAT_ID -p type_a=q[5-8]"
     echo "mul-mat-id-others     test-backend-ops test -b ROCm0 $ours -o MUL_MAT_ID -p type_a=[^q]"
     echo "mul-mat               test-backend-ops test -b ROCm0 $ours -o MUL_MAT,MUL_MAT_FUSION,MUL_MAT_ID_FUSION,SOFTCAP_RELU_SQR"
+    echo "copy-ops              test-backend-ops test -b ROCm0 $ours -o CPY,DUP,CONT,CONCAT,SET,ACC,REPEAT,PAD,ROLL,SSM_CONV,TOP_K,LIGHTNING_INDEXER,GET_ROWS,SET_ROWS"
     for i in 1 2 3 4; do
         echo "gpu-options-$i  test-gpu-options $i/4"
         echo "kv-paging-$i    test-kv-paging $i/4"

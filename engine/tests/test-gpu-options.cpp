@@ -479,6 +479,342 @@ static void test_options(ggml_backend_dev_t dev, count_t count, bool has_kernels
     printf("  used: gemv %d, gemm %d, fuse %d times, padded %d, worst NMSE %.1e\n", used[0], used[1], used[2], (int) n_pad, worst);
 }
 
+// a graph of its own memory that is computed again and again
+struct replay_graph {
+    ggml_context_ptr        ctx;
+    ggml_backend_buffer_ptr buf;
+    ggml_cgraph           * gf;
+    ggml_tensor           * x;
+    ggml_tensor           * ids;
+    ggml_tensor           * out;
+
+    // kind 0: small kernels, 1: also local memory, 2: also a copy,
+    // 3: also some of a library, and some with a stack
+    replay_graph(ggml_backend_t backend, int kind, int n_layer) {
+        const int64_t n = 256, n_token = kind == 3 ? 40 : 7;
+        ggml_init_params ip = { (size_t) (24*n_layer + 64)*ggml_tensor_overhead() + ggml_graph_overhead_custom(24*n_layer + 64, false), nullptr, true };
+        ctx.reset(ggml_init(ip));
+        ggml_context * c = ctx.get();
+        gf  = ggml_new_graph_custom(c, 24*n_layer + 64, false);
+        x   = ggml_new_tensor_2d(c, GGML_TYPE_F32, n, n_token);
+        ids = ggml_new_tensor_1d(c, GGML_TYPE_I32, n_token);
+        ggml_tensor * w = ggml_new_tensor_2d(c, GGML_TYPE_Q8_0, n, n);
+        ggml_tensor * v = ggml_new_tensor_1d(c, GGML_TYPE_F32, n);
+        ggml_tensor * down = ggml_new_tensor_2d(c, GGML_TYPE_F32, n, 20);
+        ggml_tensor * up   = ggml_new_tensor_2d(c, GGML_TYPE_F32, 20, n);
+        ggml_tensor * cur = x;
+        for (int i = 0; i < n_layer; ++i) {
+            ggml_tensor * y = ggml_mul(c, ggml_rms_norm(c, cur, 1e-6f), v);
+            y = ggml_mul_mat(c, w, y);
+            y = ggml_get_rows(c, ggml_gelu(c, y), ids);
+            if (kind == 1) {
+                ggml_tensor * order = ggml_reshape_1d(c, ggml_argsort(c, y, GGML_SORT_ORDER_DESC), n*n_token);
+                ggml_tensor * picks = ggml_get_rows(c, ggml_reshape_2d(c, v, 1, n), order);
+                y = ggml_add(c, ggml_soft_max(c, y), ggml_reshape_2d(c, picks, n, n_token));
+            }
+            if (kind == 2 && i % 5 == 4 && i < 20) {
+                y = ggml_cont(c, ggml_transpose(c, ggml_cont(c, ggml_transpose(c, y))));
+                y = ggml_cpy(c, y, ggml_new_tensor_2d(c, GGML_TYPE_F32, n, n_token));
+            }
+            if (kind == 3) {
+                y = ggml_mul_mat(c, up, ggml_mul_mat(c, down, y));
+                ggml_tensor * q = ggml_permute(c, ggml_reshape_3d(c, y, n/4, 4, n_token), 0, 2, 1, 3);
+                ggml_tensor * k = ggml_cast(c, ggml_cont(c, q), GGML_TYPE_F16);
+                y = ggml_add(c, y, ggml_reshape_2d(c, ggml_flash_attn_ext(c, q, k, k, nullptr, 0.125f, 0.0f, 0.0f), n, n_token));
+            }
+            cur = ggml_add(c, cur, y);
+        }
+        out = cur;
+        ggml_build_forward_expand(gf, out);
+        buf.reset(ggml_backend_alloc_ctx_tensors(c, backend));
+        for (ggml_tensor * t : { w, v, down, up }) {
+            const std::vector<uint8_t> data = make_data(t, 5);
+            ggml_backend_tensor_set(t, data.data(), 0, data.size());
+        }
+    }
+
+    std::vector<float> run(ggml_backend_t backend, uint32_t seed) {
+        const std::vector<uint8_t> in_x = make_data(x, seed), in_ids = make_data(ids, seed);
+        // like llama.cpp: the copies are in the queue of the GPU
+        ggml_backend_tensor_set_async(backend, x,   in_x.data(),   0, in_x.size());
+        ggml_backend_tensor_set_async(backend, ids, in_ids.data(), 0, in_ids.size());
+        ggml_backend_graph_compute_async(backend, gf);
+        std::vector<float> res(ggml_nelements(out));
+        ggml_backend_tensor_get_async(backend, out, res.data(), 0, ggml_nbytes(out));
+        ggml_backend_synchronize(backend);
+        return res;
+    }
+};
+
+static void test_replay(ggml_backend_dev_t dev, count_t count, bool has_replay) {
+    int64_t n_replay = 0;
+    // several graphs in turns, some of them longer than a chunk
+    for (const std::vector<std::array<int, 2>> & kinds : std::vector<std::vector<std::array<int, 2>>> {
+            { { 0, 1 } }, { { 3, 8 } }, { { 0, 12 }, { 1, 9 }, { 2, 15 } }, { { 0, 200 }, { 1, 130 }, { 2, 60 }, { 3, 40 } } }) {
+        ggml_backend_ptr hip(ggml_backend_dev_init(dev, "reveries"));
+        ggml_backend_ptr own(ggml_backend_dev_init(dev, "reveries,replay"));
+        std::vector<replay_graph> a, b;
+        for (const auto & [kind, n_layer] : kinds) {
+            a.emplace_back(hip.get(), kind, n_layer);
+            b.emplace_back(own.get(), kind, n_layer);
+        }
+        for (int i = 0; i < 40; ++i) {
+            const size_t j = i % 3 == 2 ? (i/3) % kinds.size() : i % kinds.size();
+            const std::string name = "graph " + std::to_string(j) + " of " + std::to_string(kinds.size()) + " with replay";
+            const std::vector<float> ref = a[j].run(hip.get(), 100 + i);
+            const std::vector<float> res = b[j].run(own.get(), 100 + i);
+            check(memcmp(ref.data(), res.data(), ref.size()*sizeof(float)) == 0, name, "other numbers in run " + std::to_string(i));
+            if (i == 25) {
+                // as if the chat had grown: this graph is new
+                a[j] = replay_graph(hip.get(), kinds[j][0], kinds[j][1] + 1);
+                b[j] = replay_graph(own.get(), kinds[j][0], kinds[j][1] + 1);
+            }
+        }
+        check(count(hip.get(), "replay") == 0, "reveries", "replay acted");
+        check((count(own.get(), "replay") > 0) == has_replay, "reveries,replay", has_replay ? "did not act" : "acted");
+        n_replay += count(own.get(), "replay");
+    }
+    printf("  replayed: %d graphs\n", (int) n_replay);
+}
+
+// 16 products with the same weights, whose data come over a
+// second queue. A graph that does not wait for them, or the
+// other way round, reads the weights of another turn
+struct copy_graph {
+    static constexpr int64_t n = 1024, n_row = 2048, n_prod = 16;
+
+    ggml_context_ptr        ctx;
+    ggml_backend_buffer_ptr buf;
+    ggml_cgraph           * gf;
+    ggml_tensor           * w;
+    ggml_tensor           * x;
+    ggml_tensor           * out;
+
+    copy_graph(ggml_backend_t backend, ggml_tensor * weights) : w(weights) {
+        ggml_init_params ip = { 64*ggml_tensor_overhead() + ggml_graph_overhead_custom(64, false), nullptr, true };
+        ctx.reset(ggml_init(ip));
+        gf = ggml_new_graph_custom(ctx.get(), 64, false);
+        x  = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, n);
+        ggml_tensor * outs = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n_row, n_prod);
+        for (int64_t i = 0; i < n_prod; ++i) {
+            ggml_tensor * y = ggml_mul_mat(ctx.get(), w, x);
+            ggml_build_forward_expand(gf, ggml_cpy(ctx.get(), y, ggml_view_1d(ctx.get(), outs, n_row, i*outs->nb[1])));
+        }
+        out = outs;
+        buf.reset(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
+        const std::vector<uint8_t> data = make_data(x, 3);
+        ggml_backend_tensor_set(x, data.data(), 0, data.size());
+    }
+};
+
+// another GPU of the same backend, or nullptr
+static ggml_backend_dev_t other_gpu(ggml_backend_dev_t dev) {
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t d = ggml_backend_dev_get(i);
+        if (d != dev && ggml_backend_dev_backend_reg(d) == ggml_backend_dev_backend_reg(dev)) {
+            return d;
+        }
+    }
+    return nullptr;
+}
+
+// second: a GPU that the same thread uses in between, or nullptr
+static void test_copies(ggml_backend_dev_t dev, ggml_backend_dev_t second, count_t count, bool has_replay) {
+    typedef void (*hold_t)(ggml_backend_t, bool);
+    const auto hold = (hold_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_replay_hold");
+    ggml_backend_ptr hip(ggml_backend_dev_init(dev, "reveries"));
+    ggml_backend_ptr own(ggml_backend_dev_init(dev, "reveries,replay"));
+    ggml_backend_ptr queue(ggml_backend_dev_init(dev, "copy,replay"));
+    ggml_init_params ip = { 2*ggml_tensor_overhead(), nullptr, true };
+    ggml_context_ptr ctx(ggml_init(ip));
+    ggml_tensor * w = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, copy_graph::n, copy_graph::n_row);
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), own.get()));
+    copy_graph a(hip.get(), w), b(own.get(), w);
+
+    ggml_backend_ptr away(second ? ggml_backend_dev_init(second, nullptr) : nullptr);
+    ggml_context_ptr ctx_away(ggml_init(ip));
+    ggml_tensor * w_away = ggml_new_tensor_2d(ctx_away.get(), GGML_TYPE_F32, copy_graph::n, copy_graph::n_row);
+    ggml_backend_buffer_ptr buf_away(away ? ggml_backend_alloc_ctx_tensors(ctx_away.get(), away.get()) : nullptr);
+    std::unique_ptr<copy_graph> c(away ? new copy_graph(away.get(), w_away) : nullptr);
+    const auto go_away = [&]() {
+        if (c) {
+            ggml_backend_graph_compute(away.get(), c->gf);
+        }
+    };
+
+    // the weights of four turns, in pinned memory and in other
+    const size_t size = ggml_nbytes(w), size_out = ggml_nbytes(a.out);
+    ggml_backend_buffer_ptr pinned(ggml_backend_buft_alloc_buffer(ggml_backend_dev_host_buffer_type(dev), 6*size));
+    char * host = (char *) ggml_backend_buffer_get_base(pinned.get());
+    std::vector<std::vector<uint8_t>> data;
+    std::vector<std::vector<char>>    refs;
+    for (int i = 0; i < 4; ++i) {
+        data.push_back(make_data(w, 50 + i));
+        memcpy(host + i*size, data[i].data(), size);
+        ggml_backend_tensor_set(w, data[i].data(), 0, size);
+        ggml_backend_graph_compute(hip.get(), a.gf);
+        refs.emplace_back(size_out);
+        ggml_backend_tensor_get(a.out, refs[i].data(), 0, size_out);
+    }
+
+    std::mt19937 rng(11);
+    std::vector<ggml_backend_event_ptr> events;
+    for (int i = 0; i < 8; ++i) {
+        events.emplace_back(ggml_backend_event_new(dev));
+    }
+    ggml_backend_ptr more;
+    for (int i = 0; i < 900; ++i) {
+        const std::string name = "copies, turn " + std::to_string(i);
+        if (hold && i % 100 >= 80) { // HIP does some
+            hold(own.get(),   i % 100 < 90);
+            hold(queue.get(), i % 100 < 90);
+        }
+        if (i % 150 == 0) { // queues come and go
+            more.reset(ggml_backend_dev_init(dev, "copy,replay"));
+        }
+        const int turn = i % 4;
+        ggml_backend_event_t done_graph = events[0].get(), done_copy = events[1].get();
+        if (i % 4 == 0) {
+            go_away();
+        }
+        // the graph of the turn before still reads the weights
+        ggml_backend_event_record(done_graph, own.get());
+        ggml_backend_event_wait(queue.get(), done_graph);
+        ggml_backend_event_wait(more.get(),  done_graph);
+        std::vector<size_t> cuts = { 0, size };
+        for (int k = rng() % 12; k > 0; --k) {
+            cuts.push_back(rng() % (size/64)*64);
+        }
+        std::sort(cuts.begin(), cuts.end());
+        if (i % 5 == 3) { // first the wrong ones: the last copy counts
+            const size_t part = size/2 - 4096*(rng() % 512);
+            ggml_backend_tensor_set_async(queue.get(), w, host + (turn + 1) % 4*size, rng() % 2 ? 0 : size - part, part);
+            ggml_backend_event_record(events[6].get(), queue.get());
+            ggml_backend_event_wait(more.get(), events[6].get());
+        }
+        std::vector<ggml_backend_event_t> open;
+        for (size_t k = 0; k + 1 < cuts.size(); ++k) {
+            const char * src = i % 7 == 6 ? (const char *) data[turn].data() : host + turn*size;
+            ggml_backend_t by = k % 3 == 2 ? more.get() : queue.get();
+            ggml_backend_tensor_set_async(by, w, src + cuts[k], cuts[k], cuts[k + 1] - cuts[k]);
+            if (i % 3 == 0 && open.size() < 4) { // many small batches
+                open.push_back(events[2 + open.size()].get());
+                ggml_backend_event_record(open.back(), by);
+            }
+        }
+        for (ggml_backend_event_t e : open) {
+            ggml_backend_event_wait(i % 2 ? queue.get() : own.get(), e);
+        }
+        ggml_backend_event_record(events[7].get(), more.get());
+        ggml_backend_event_wait(i % 2 ? queue.get() : own.get(), events[7].get()); // or by way of the queue
+        ggml_backend_event_record(done_copy, queue.get());
+        ggml_backend_event_wait(own.get(), done_copy);
+        ggml_backend_graph_compute_async(own.get(), b.gf);
+
+        if (i % 5 == 0) {
+            go_away();
+        }
+        // the results take the same way back
+        ggml_backend_event_record(done_graph, own.get());
+        ggml_backend_event_wait(queue.get(), done_graph);
+        ggml_backend_tensor_get_async(queue.get(), b.out, host + 4*size, 0, size_out);
+        if (i % 2) {
+            ggml_backend_event_record(done_copy, queue.get());
+            ggml_backend_event_synchronize(done_copy);
+        } else {
+            ggml_backend_synchronize(queue.get());
+        }
+        check(memcmp(host + 4*size, refs[turn].data(), size_out) == 0, name, "other numbers");
+    }
+    check((count(own.get(), "replay") > 0) == has_replay, "copies", has_replay ? "no graph was replayed" : "replay acted");
+    printf("  copies over a second queue: 900 turns%s, %d graphs replayed\n", away ? ", beside another GPU" : "", (int) count(own.get(), "replay"));
+}
+
+// events in another order than usual, and queues and memory that
+// go away while others still wait for them
+static void test_order(ggml_backend_dev_t dev) {
+    ggml_backend_ptr own(ggml_backend_dev_init(dev, "reveries,replay"));
+    ggml_backend_ptr queue(ggml_backend_dev_init(dev, "copy,replay"));
+    ggml_init_params ip = { 2*ggml_tensor_overhead(), nullptr, true };
+    ggml_context_ptr ctx(ggml_init(ip));
+    ggml_tensor * w = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, copy_graph::n, copy_graph::n_row);
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), own.get()));
+    copy_graph g(own.get(), w);
+
+    const size_t size = ggml_nbytes(w), size_out = ggml_nbytes(g.out);
+    const auto pinned = [&](size_t n) { return ggml_backend_buffer_ptr(ggml_backend_buft_alloc_buffer(ggml_backend_dev_host_buffer_type(dev), n)); };
+    ggml_backend_buffer_ptr memory = pinned(3*size);
+    char * host = (char *) ggml_backend_buffer_get_base(memory.get());
+    char * back = host + 2*size;
+    std::vector<char> refs[2];
+    for (int i = 0; i < 2; ++i) {
+        const std::vector<uint8_t> data = make_data(w, 60 + i);
+        memcpy(host + i*size, data.data(), size);
+        ggml_backend_tensor_set(w, host + i*size, 0, size);
+        ggml_backend_graph_compute(own.get(), g.gf);
+        refs[i].resize(size_out);
+        ggml_backend_tensor_get(g.out, refs[i].data(), 0, size_out);
+    }
+    ggml_backend_event_ptr first(ggml_backend_event_new(dev)), last(ggml_backend_event_new(dev));
+    for (int i = 0; i < 200; ++i) {
+        const int  now = i % 2;
+        const auto good = [&](const char * what) { check(memcmp(back, refs[now].data(), size_out) == 0, what, "other numbers in turn " + std::to_string(i)); };
+        ggml_backend_tensor_set(w, host + now*size, 0, size);
+
+        // an older event after a newer one: both graphs are done
+        ggml_backend_graph_compute_async(own.get(), g.gf);
+        ggml_backend_event_record(first.get(), own.get());
+        ggml_backend_graph_compute_async(own.get(), g.gf);
+        ggml_backend_event_record(last.get(), own.get());
+        ggml_backend_event_wait(queue.get(), last.get());
+        ggml_backend_event_wait(queue.get(), first.get());
+        ggml_backend_tensor_set_async(queue.get(), w, host + (1 - now)*size, 0, size);
+        ggml_backend_synchronize(queue.get());
+        ggml_backend_tensor_get(g.out, back, 0, size_out);
+        good("an older event");
+
+        // the queue that computes copies, too, then waits
+        ggml_backend_tensor_set_async(queue.get(), w, host + now*size, 0, size);
+        ggml_backend_synchronize(queue.get());
+        memset(back, 0, size_out);
+        ggml_backend_graph_compute_async(own.get(), g.gf);
+        ggml_backend_tensor_get_async(own.get(), g.out, back, 0, size_out);
+        ggml_backend_tensor_get_async(queue.get(), w, host + 2*size + size_out, 0, 4096);
+        ggml_backend_event_record(first.get(), queue.get());
+        ggml_backend_event_wait(own.get(), first.get());
+        ggml_backend_event_record(last.get(), own.get());
+        ggml_backend_event_synchronize(last.get());
+        good("a copy of the queue that computes");
+
+        // a queue goes away while another one waits for it
+        {
+            ggml_backend_ptr away(ggml_backend_dev_init(dev, "copy,replay"));
+            ggml_backend_event_wait(away.get(), last.get());
+            ggml_backend_tensor_set_async(away.get(), w, host + (1 - now)*size, 0, size);
+            ggml_backend_event_record(first.get(), away.get());
+            ggml_backend_graph_compute_async(own.get(), g.gf);
+            ggml_backend_graph_compute_async(own.get(), g.gf);
+            ggml_backend_event_wait(own.get(), first.get());
+        }
+        ggml_backend_event_record(last.get(), own.get());
+        ggml_backend_event_wait(queue.get(), last.get());
+
+        // memory goes away right after a copy
+        {
+            ggml_backend_buffer_ptr data = pinned(size);
+            memcpy(ggml_backend_buffer_get_base(data.get()), host + now*size, size);
+            ggml_backend_tensor_set_async(queue.get(), w, ggml_backend_buffer_get_base(data.get()), 0, size);
+        }
+        ggml_backend_event_record(first.get(), queue.get());
+        ggml_backend_event_wait(own.get(), first.get());
+        ggml_backend_graph_compute_async(own.get(), g.gf);
+        ggml_backend_synchronize(own.get());
+        ggml_backend_tensor_get(g.out, back, 0, size_out);
+        good("a queue and memory that went away");
+    }
+    printf("  events in another order: 200 turns\n");
+}
+
 // one kernel per product, weights that are not in the cache
 static double time_products(ggml_backend_t backend, ggml_tensor * pool, ggml_type type, int64_t rows, int64_t k, int64_t tokens, int64_t experts, int reps) {
     const size_t  size = ggml_row_size(type, k)*rows*std::max<int64_t>(experts, 1);
@@ -626,11 +962,24 @@ int main(int argc, char ** argv) {
             bench(dev, params, types.empty() ? wide_types : types, shapes, quick);
             continue;
         }
+        if (argc > 1 && strcmp(argv[1], "replay") == 0) {
+            auto * has_replay = (has_kernels_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_replay");
+            test_replay(dev, count, has_replay != nullptr && has_replay(dev));
+            test_copies(dev, other_gpu(dev), count, has_replay != nullptr && has_replay(dev));
+            test_order(dev);
+            continue;
+        }
         if (argc > 1 && strcmp(argv[1], "tokens") == 0) {
             test_tokens(dev, true, 0, 1);
             continue;
         }
         test_options(dev, count, has_kernels(dev), part - 1, n_part);
+        if (part == 1) {
+            auto * has_replay = (has_kernels_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_replay");
+            test_replay(dev, count, has_replay != nullptr && has_replay(dev));
+            test_copies(dev, other_gpu(dev), count, has_replay != nullptr && has_replay(dev));
+            test_order(dev);
+        }
         if (has_kernels(dev)) {
             test_tokens(dev, false, part - 1, n_part);
         }

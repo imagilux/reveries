@@ -291,6 +291,19 @@ static const io_option io_options[] = {
         [](const common_params_io_engine & io) { return std::string(switch_str(io.fuse)); },
     },
     {
+        "replay", "auto|on|off",
+        "record the kernels of a graph once and give them to the GPU as one buffer of commands (RDNA4), instead of one packet per kernel: a launch then costs about 0.3 us, not 2. "
+        "The numbers stay the same. auto: on where the GPU can do it",
+        [](common_params_io_engine & io, const std::string & v) { return parse_switch(io.replay, v); },
+        [](const common_params_io_engine & io) { return std::string(switch_str(io.replay)); },
+    },
+    {
+        "short-list", "auto|on|off",
+        "the list of candidates starts without the words that top-k or min-p remove, if no sampler before them changes the list. The chosen words stay the same. auto: on",
+        [](common_params_io_engine & io, const std::string & v) { return parse_switch(io.short_list, v); },
+        [](const common_params_io_engine & io) { return std::string(switch_str(io.short_list)); },
+    },
+    {
         "draft-vocab", "auto|on|off",
         "the draft head scores only the likely tokens: the first quarter of the vocabulary (at most 65536) and the last 8192 others of the chats, or all of them while the model "
         "often chooses another one. the model checks every draft, so the answers stay the same. auto: on from 65536 tokens",
@@ -478,6 +491,7 @@ llama_io_engine_params common_io_engine_to_llama(const common_params_io_engine &
     res.gemm            = io.gemm != COMMON_IO_OFF;
     res.ram_lock        = io.ram_lock == COMMON_IO_ON;
     res.fuse            = io.fuse != COMMON_IO_OFF;
+    res.replay          = io.replay != COMMON_IO_OFF;
     res.cpu_batch       = io.cpu_batch;
     res.second_dev      = io.second_dev;
     res.second_size     = (size_t) io.second_size;
@@ -1706,6 +1720,8 @@ common_io_pc io_find_pc(const common_params & params, const io_meter & meter, co
         pc.gpu_lookup = pc.gpu_lookup && reg == "CUDA";
         auto * gemv = (bool (*)(ggml_backend_dev_t)) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_dev_gemv");
         pc.gemv = pc.gemv || (gemv != nullptr && gemv(dev));
+        auto * replay = (bool (*)(ggml_backend_dev_t)) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_dev_replay");
+        pc.replay = pc.replay || (replay != nullptr && replay(dev));
         const bool measured = !loaded && !pc.gpu_shares_ram;
         const std::vector<double> samples = measured ? io_link_samples(dev) : std::vector<double>();
         const double gbps = common_io_link_gbps(samples);
@@ -2029,6 +2045,13 @@ static bool io_plan(common_params & params, const common_io_wish & wish, io_mete
     }
     io.gemm = io.gemm != COMMON_IO_OFF && pc.gemv ? COMMON_IO_ON : COMMON_IO_OFF;
     io.fuse = io.fuse != COMMON_IO_OFF ? COMMON_IO_ON : COMMON_IO_OFF;
+    io.why_replay = pc.replay ? "" : "no GPU here can do it";
+    if (io.replay == COMMON_IO_ON && !pc.replay) {
+        warnings.push_back("replay=on is not possible, it is off: " + io.why_replay);
+    }
+    io.replay = io.replay != COMMON_IO_OFF && pc.replay ? COMMON_IO_ON : COMMON_IO_OFF;
+    io.short_list = io.short_list != COMMON_IO_OFF ? COMMON_IO_ON : COMMON_IO_OFF;
+    params.sampling.short_list = io.short_list == COMMON_IO_ON;
 
     // the chats share the copied tokens, each needs its scores
     const int32_t n_outputs = params.n_outputs_max, n_outputs_per_seq = params.n_outputs_max_per_seq;
@@ -2374,6 +2397,7 @@ void common_io_engine_report(const common_params & params, const llama_context *
     const std::string gemv = io.gemv != COMMON_IO_OFF ? "decode kernels tuned for the GPU" : io.why_gemv.empty() ? "off" : "off: " + io.why_gemv;
     const std::string gemm = io.gemm != COMMON_IO_OFF ? "prompt kernels tuned for the GPU" : io.why_gemm.empty() ? "off" : "off: " + io.why_gemm;
     const char * fuse = io.fuse == COMMON_IO_OFF ? "off: switched off" : "products with a bias and softplus also for two tokens, the expert activations";
+    const std::string replay = io.replay != COMMON_IO_OFF ? "the GPU gets a graph as one buffer of commands" : io.why_replay.empty() ? "off" : "off: " + io.why_replay;
     auto share_str = [&](bool prompts) {
         return params.moe_cache_cpu_share > 0.0f ? string_format("%.2f, %s: the CPU computes the missing experts%s", (double) params.moe_cache_cpu_share,
             io.why_cpu_share.c_str(), prompts ? " while writing and in short prompts, long ones copy them" : ", and reads prompts too") : "off: " + io.why_cpu_share;
@@ -2383,6 +2407,8 @@ void common_io_engine_report(const common_params & params, const llama_context *
         IO_INF("  %-16s %s", "gemv", gemv.c_str());
         IO_INF("  %-16s %s", "gemm", gemm.c_str());
         IO_INF("  %-16s %s", "fuse", fuse);
+        IO_INF("  %-16s %s", "replay", replay.c_str());
+        IO_INF("  %-16s %s", "short-list", io.short_list != COMMON_IO_OFF ? "the list of candidates starts without what top-k or min-p remove" : "off: switched off");
         IO_INF("  %-16s %s", "cpu-share", share_str(false).c_str());
         return;
     }
@@ -2463,6 +2489,8 @@ void common_io_engine_report(const common_params & params, const llama_context *
     IO_INF("  %-16s %s", "gemv", gemv.c_str());
     IO_INF("  %-16s %s", "gemm", gemm.c_str());
     IO_INF("  %-16s %s", "fuse", fuse);
+    IO_INF("  %-16s %s", "replay", replay.c_str());
+    IO_INF("  %-16s %s", "short-list", io.short_list != COMMON_IO_OFF ? "the list of candidates starts without what top-k or min-p remove" : "off: switched off");
     IO_INF("  %-16s %s", "cpu-share", share_str(info.prefetch_prompt).c_str());
     if (!io.why_draft_copy.empty()) {
         IO_INF("  %-16s off: %s", "draft-copy", io.why_draft_copy.c_str());

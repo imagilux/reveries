@@ -31,6 +31,8 @@ struct common_params_io_engine {
     common_io_switch gemm            = COMMON_IO_AUTO;
     common_io_switch ram_lock        = COMMON_IO_AUTO;
     common_io_switch fuse            = COMMON_IO_AUTO;
+    common_io_switch replay          = COMMON_IO_AUTO;
+    common_io_switch short_list      = COMMON_IO_AUTO;
     common_io_switch cpu_share       = COMMON_IO_AUTO;
     common_io_switch second_gpu      = COMMON_IO_AUTO;
     common_io_switch draft_vocab     = COMMON_IO_AUTO;
@@ -71,6 +73,7 @@ struct common_params_io_engine {
     std::string why_prefetch_prompt;
     std::string why_gemv;
     std::string why_gemm;
+    std::string why_replay;
     std::string why_ram_lock;
     std::string why_cpu_share;
     std::string why_draft_copy;
@@ -132,6 +135,7 @@ struct common_io_pc {
     int64_t kv_drive       = -1;    // bytes free for a file of KV rows, -1 = not possible
     std::string kv_why;             // why not
     bool    gemv           = false; // a GPU has decode kernels tuned for it
+    bool    replay         = false; // a GPU can launch a graph as one buffer
     int64_t memlock        = -1;    // bytes that may be locked in RAM, -1 = no limit
     int     vm_move_locked = -1;    // vm.compact_unevictable_allowed, -1 = unknown
     int     vm_compact_bg  = -1;    // vm.compaction_proactiveness, -1 = unknown
