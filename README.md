@@ -7,7 +7,7 @@
 - The KV cache can stay in RAM too, if the model has sparse attention with an index, and partly on the SSD for chats that are longer than the RAM holds.
 - At the start, the engine checks your GPU, RAM and model, and picks sizes that fit.
 
-Example: Mistral 5 Nano (53 GB) on an RX 9070 XT (16 GB) writes 55 tokens per second, or 64 with its draft head. It has room for up to 262,144 tokens, depending on your free RAM. Plain llama.cpp with default settings writes 30 and has room for 4,096.
+Example: Mistral 5 Nano (53 GB) on an RX 9070 XT (16 GB) writes 59 tokens per second, or 65 with its draft head. It has room for up to 262,144 tokens, depending on your free RAM. Plain llama.cpp writes 30 with default settings and room for 4,096 tokens, or 41 when tuned. The [numbers](#speed-and-accuracy) are below.
 
 ## Feature set
 
@@ -25,6 +25,41 @@ Example: Mistral 5 Nano (53 GB) on an RX 9070 XT (16 GB) writes 55 tokens per se
 - **Experts locked in RAM**, so the system can't swap or move them while the GPU reads them (`ram-lock`).
 - **Small GPUs:** experts are copied one tensor at a time, so 8 GB cards fit.
 - **Kernels tuned for RDNA4:** decode, prompts and fused steps (`gemv`, `gemm`, `fuse`).
+
+## Speed and accuracy
+
+Mistral 5 Nano on an RX 9070 XT (16 GB) with a Ryzen 7 7700X and 60 GB of RAM. Tokens per second, median of 5 fresh starts (slowest to fastest):
+
+| Setup | Writing, short chat | Writing, 64k chat | Writing, 200k chat | Reading, 64k | Reading, 200k | Seconds to the first word, 200k |
+| --- | --- | --- | --- | --- | --- | --- |
+| llama.cpp, default settings | 30.1 (29.6 to 30.5) | no room | no room | no room | no room | no room |
+| llama.cpp, tuned | 40.8 (40.1 to 41.4) | 38.4 (37.9 to 38.9) | 33.5 (32.9 to 34.1) | 1180 (1179 to 1183) | 808 (808 to 811) | 173.6 (173.0 to 173.7) |
+| reveries | 59.3 (56.0 to 59.7) | 57.6 (57.5 to 57.7) | 55.9 (55.7 to 56.1) | 2665 (2662 to 2678) | 2376 (2375 to 2385) | 59.2 (59.0 to 59.2) |
+| llama.cpp, tuned, draft head | 38.8 (37.6 to 40.7) | 35.1 (33.5 to 36.7) | 31.7 (31.0 to 32.3) | 933 (931 to 934) | 660 (659 to 661) | 209.4 (209.2 to 209.7) |
+| reveries, draft head | 65.3 (61.7 to 67.2) | 65.7 (58.1 to 71.7) | 67.0 (65.5 to 68.7) | 2363 (2362 to 2368) | 2091 (2089 to 2093) | 67.2 (67.2 to 67.5) |
+
+The 200k chat begins with the 64k one, so its reading numbers are for 140,000 new tokens.
+
+Accuracy against llama.cpp with its default settings (prompts / writing), and memory:
+
+| Setup | KL divergence | Same best word | Context | GPU memory | RAM | Drafts kept | Longest pause | Stopped by the driver |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| llama.cpp, default settings | the reference |  | 4,096 | 14.8 GiB | 1 GiB + 49 GiB file cache | - | 0.04 s | 0.0 s |
+| llama.cpp, tuned | 0.0000 / 0.0011 | 100.0% / 99.2% | 210,176 | 15.5 GiB | 4 GiB + 49 GiB file cache | - | 0.05 s | 0.0 s |
+| reveries | 0.0017 / 0.0020 | 99.1% / 99.0% | 262,144 | 15.2 GiB | 49 GiB | - | 0.25 s | 0.7 s |
+| llama.cpp, tuned, draft head | 0.0000 / 0.0011 | 100.0% / 99.2% | 210,176 | 15.7 GiB | 3 GiB + 50 GiB file cache | 71% | 0.11 s | 2.9 s |
+| reveries, draft head | 0.0017 / 0.0020 | 99.1% / 99.0% | 262,144 | 15.3 GiB | 50 GiB | 67% | 0.69 s | 1.7 s |
+
+- **Model file:** [`NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf`](https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF) from ggml-org, unmodified: revision `f3fb9c7`, 53,382,640,032 bytes, SHA-256 `ddd9c24d20d8d7b0d7c0a0f20a57f547eb09296ad45817645e0c3a2baa1d6347`. Its experts are MXFP4, the other weights Q8_0. The draft head is the MTP file of the same repository.
+- **Tuned llama.cpp:** `--ctx-size 210000 --moe-cache-fit --ubatch-size 4096 --batch-size 4096`, the best of 13 settings that we tried with room for the longest chat. With the draft head: `--ctx-size 210000 --moe-cache-fit --spec-draft-n-max 1`.
+- **Accuracy:** measured with 2,048 tokens at a time as in prompts, and with 2 as in writing. If llama.cpp reads 2 instead of 2,048 tokens at a time, it differs from itself by 0.0017, with 98.9% same best words.
+- **Longest pause:** between two pieces of one answer. The GPU driver sometimes stops all work for a moment, mostly in the first answers after a start.
+
+Repeat it on your PC. All single results of ours are in [`bench/results/`](bench/results/):
+
+```bash
+python3 bench/bench.py /path/to/models model.gguf --draft draft-head.gguf
+```
 
 ## Build the image
 
