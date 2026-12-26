@@ -77,6 +77,7 @@ struct common_params_io_engine {
     bool must_prefetch_token  = false;
     bool must_second_gpu      = false;
     bool must_prefetch_prompt = false;
+    bool must_draft_copy      = false;
 
     std::shared_ptr<common_io_engine_state> state; // what the plan started from, to make it again
     int n_retry = 0;
@@ -102,6 +103,9 @@ void common_io_engine_plan(common_params & params);
 // asks for less memory, false if nothing is left to lower
 bool common_io_engine_retry_model  (common_params & params);
 bool common_io_engine_retry_context(common_params & params, llama_context_params & cparams);
+
+// drafts whose experts fit in the cache
+void common_io_engine_fit(common_params & params, const llama_context * ctx);
 
 // lists what runs
 void common_io_engine_report(const common_params & params, const llama_context * ctx);
@@ -154,6 +158,9 @@ common_io_two_gpus common_io_engine_second_gpu(common_io_switch wish, const std:
 // most tokens of a draft with a copy from the chat, by the GPU
 // memory that taking back one more token needs
 int32_t common_io_engine_draft_copy(int32_t wish, int64_t bytes_per_token, int64_t memory);
+
+// the same, for passes of up to n_batch tokens
+int32_t common_io_engine_fit_copy(int32_t n_copy, int32_t n_batch);
 
 // cache-routing: the entry to use, by the ms per token of off
 // and of larger and larger values. 0 = off is fast enough

@@ -100,7 +100,7 @@ index 21c0924..49d7527 100644
      bool in_example(enum llama_example ex);
      bool is_exclude(enum llama_example ex);
 diff --git a/common/common.cpp b/common/common.cpp
-index a218874..ba4eec7 100644
+index a218874..fdabf69 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
 @@ -1736,6 +1736,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
@@ -123,7 +123,7 @@ index a218874..ba4eec7 100644
      if (model == NULL) {
          return;
      }
-@@ -1853,10 +1859,14 @@ common_init_result::common_init_result(common_params & params, bool model_only)
+@@ -1853,10 +1859,15 @@ common_init_result::common_init_result(common_params & params, bool model_only)
      }
  
      llama_context * lctx = llama_init_from_model(model, cparams);
@@ -134,11 +134,12 @@ index a218874..ba4eec7 100644
          COM_ERR("failed to create context with model '%s'\n", params.model.path.c_str());
          return;
      }
++    common_io_engine_fit(params, lctx);
 +    common_io_engine_report(params, lctx);
  
      pimpl->context.reset(lctx);
  
-@@ -2015,6 +2025,7 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
+@@ -2015,6 +2026,7 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
          // reset samplers to reset RNG state after warmup to the seeded state
          res->reset_samplers();
      }
@@ -146,7 +147,7 @@ index a218874..ba4eec7 100644
  
      return res;
  }
-@@ -2243,6 +2254,8 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+@@ -2243,6 +2255,8 @@ struct llama_context_params common_context_params_to_llama(const common_params &
      cparams.moe_cache_size      = params.moe_cache_size;
      cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
  
@@ -3457,7 +3458,7 @@ index c52bb44..a0b3885 100644
      bool embeddings_layer_inp_dev;  // write enabled layer inputs to a device buffer instead of host
      bool embeddings_layer_inp_attn; // extract the input of the layer's attention instead of the layer input
 diff --git a/src/llama-ext.h b/src/llama-ext.h
-index 72fd4fd..6b825bd 100644
+index 72fd4fd..446c0df 100644
 --- a/src/llama-ext.h
 +++ b/src/llama-ext.h
 @@ -124,6 +124,7 @@ struct llama_device_memory_data {
@@ -3468,7 +3469,7 @@ index 72fd4fd..6b825bd 100644
  LLAMA_API int32_t llama_model_n_devices(const struct llama_model * model);
  
  // bytes of the host tensors that are read on demand from the mapped file (--lazy-mode), whatever the load mode
-@@ -144,10 +145,79 @@ LLAMA_API uint32_t llama_model_moe_cache_borrow_n_tokens(const struct llama_mode
+@@ -144,10 +145,80 @@ LLAMA_API uint32_t llama_model_moe_cache_borrow_n_tokens(const struct llama_mode
  // for a model that is loaded without allocations: of those that it would keep there
  LLAMA_API size_t llama_get_moe_cache_borrow_size(const struct llama_context * ctx, ggml_backend_dev_t dev);
  
@@ -3504,6 +3505,7 @@ index 72fd4fd..6b825bd 100644
 +    size_t  expert_tensor     = 0; // the largest tensor of them
 +    int32_t expert_slots      = 0; // how many of them fit in the cache
 +    int32_t expert_slots_lent = 0; // slots in the compute buffer, for small ubatches
++    int32_t expert_batch      = 0; // the largest ubatch with room for its experts
 +
 +    int32_t n_layer_known = 0; // layers that know their experts before the attention
 +    int32_t n_layer_guess = 0; // layers that guess them there
@@ -4982,7 +4984,7 @@ index 118e2a9..823ab9f 100644
      void create_tensor_gate_up_exps(llama_layer & layer, int bid, int64_t n_embd_,
                  int64_t n_ff_, int64_t n_expert_, int flags);
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
-index dfa0504..f492b61 100644
+index dfa0504..0a596b3 100644
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
 @@ -6,6 +6,8 @@
@@ -7512,7 +7514,7 @@ index dfa0504..f492b61 100644
  }
  
  std::vector<ggml_tensor *> llama_moe_cache::get_experts_all(const ggml_tensor * w) const {
-@@ -2924,15 +4629,359 @@ std::vector<ggml_tensor *> llama_moe_cache::get_experts_all(const ggml_tensor *
+@@ -2924,15 +4629,365 @@ std::vector<ggml_tensor *> llama_moe_cache::get_experts_all(const ggml_tensor *
  
  void llama_moe_cache::set_matmul_backend(const llm_graph_context & g, ggml_tensor * mm, const ggml_tensor * w, int32_t il) const {
      const auto * b = pimpl->find_binding(w, il);
@@ -7602,6 +7604,7 @@ index dfa0504..f492b61 100644
 +    info.ram_locked = p.locked + (p.ram ? p.ram->locked() : 0);
 +    size_t n_layers = 0;
 +    size_t n_pinned = 0;
++    size_t n_groups = 0;
 +    bool   can_dev  = false; // also if it is switched off now
 +    for (const auto & g : p.groups) {
 +        if (g.n_slots == 0 || !g.host) {
@@ -7617,7 +7620,12 @@ index dfa0504..f492b61 100644
 +            info.expert_tensor = std::max(info.expert_tensor, ggml_nbytes(w));
 +        }
 +        info.expert_slots      += g.n_slots;
-+        info.expert_slots_lent += p.is_borrowed((int32_t) (&g - p.groups.data())) ? g.n_slots : 0;
++        const bool lent = p.is_borrowed((int32_t) (&g - p.groups.data()));
++        info.expert_slots_lent += lent ? g.n_slots : 0;
++        // see get_slot_map
++        const int64_t n_fit = g.n_slots >= g.ref[0]->ne[2] ? p.max_batch : std::min<int64_t>(p.max_batch, g.n_slots/p.n_expert_used);
++        const int32_t batch = (int32_t) (lent ? std::min<int64_t>(n_fit, p.borrow_n_tokens) : n_fit);
++        info.expert_batch   = n_groups++ == 0 ? batch : std::min(info.expert_batch, batch);
 +        const bool dev = g.dev.ok && p.device_on;
 +        info.lookup_device      = info.lookup_device   || dev;
 +        can_dev                 = can_dev || g.dev.ok;
@@ -7873,7 +7881,7 @@ index dfa0504..f492b61 100644
      const int32_t il = layer.il;
      ggml_context * ctx0 = g.ctx0;
  
-@@ -2963,8 +5012,17 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+@@ -2963,8 +5018,17 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
          cpu_part = cpu_part && !(w != nullptr && g.hdmd != nullptr && g.hdmd->rot.count(w) > 0);
      }
  
@@ -7893,7 +7901,7 @@ index dfa0504..f492b61 100644
      if (slot_map == nullptr) {
          return skip();
      }
-@@ -3058,6 +5116,9 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+@@ -3058,6 +5122,9 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
      }
      ggml_backend_sched_set_tensor_backend(g.sched, slots, pimpl->backend(il));
      g.cb(slots, "ffn_moe_slots", il);
@@ -7903,7 +7911,7 @@ index dfa0504..f492b61 100644
  
      pimpl->layers[il].n_used = (int32_t) selected_experts->ne[0];
  
-@@ -3104,6 +5165,20 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const
+@@ -3104,6 +5171,20 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const
      }
  
      ggml_tensor * experts = build(cur, selected_experts, lookup.slots, true, user_data);
@@ -7924,7 +7932,7 @@ index dfa0504..f492b61 100644
      if (lookup.slots_miss != nullptr) {
          // the cached experts first, so that they are computed while the missing ones are copied, each pass gives zero for the other experts
          ggml_build_forward_expand(g.gf, experts);
-@@ -3144,6 +5219,10 @@ int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor
+@@ -3144,6 +5225,10 @@ int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor
  }
  
  bool llama_moe_cache::upload_experts(const ggml_tensor * w, ggml_tensor * dst, size_t offset, size_t size) {
@@ -7935,7 +7943,7 @@ index dfa0504..f492b61 100644
      if (!pimpl->reader || pimpl->pins.has(w)) {
          return false;
      }
-@@ -3153,9 +5232,12 @@ bool llama_moe_cache::upload_experts(const ggml_tensor * w, ggml_tensor * dst, s
+@@ -3153,9 +5238,12 @@ bool llama_moe_cache::upload_experts(const ggml_tensor * w, ggml_tensor * dst, s
  
  void llama_moe_cache::flush_uploads(ggml_backend_t backend) {
      if (!pimpl->uploads.empty()) {
@@ -7949,7 +7957,7 @@ index dfa0504..f492b61 100644
  }
  
  uint32_t llama_moe_cache::borrow_n_tokens() const {
-@@ -3190,6 +5272,7 @@ bool llama_moe_cache::borrow_active() const {
+@@ -3190,6 +5278,7 @@ bool llama_moe_cache::borrow_active() const {
  }
  
  void llama_moe_cache::borrow_invalidate() {
@@ -8113,10 +8121,10 @@ index 4ea6fb7..e17f669 100644
  
      store_inputs();
 diff --git a/src/models/models.h b/src/models/models.h
-index 39a2c11..8535b34 100644
+index 39a2c11..6050fec 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
-@@ -1755,9 +1755,12 @@ struct llama_model_nemochonk : public llama_model_base {
+@@ -1755,9 +1755,13 @@ struct llama_model_nemochonk : public llama_model_base {
          ggml_tensor * build_trunk(llm_graph_input_mem_hybrid * inp);
          ggml_tensor * build_mtp(llm_graph_input_mem_hybrid * inp);
          ggml_tensor * build_mqa(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
@@ -8127,11 +8135,12 @@ index 39a2c11..8535b34 100644
          ggml_tensor * build_gdp(llm_graph_input_rs * inp, ggml_tensor * x, int il);
 +
 +        class llm_graph_input_kv_visible * inp_visible = nullptr; // with paged K and V
++        ggml_tensor * in_order = nullptr; // 0, 1, 2... for each token
      };
  };
  
 diff --git a/src/models/nemochonk.cpp b/src/models/nemochonk.cpp
-index 6778ce9..fe20bdb 100644
+index 6778ce9..ba262a5 100644
 --- a/src/models/nemochonk.cpp
 +++ b/src/models/nemochonk.cpp
 @@ -1,6 +1,36 @@
@@ -8240,7 +8249,7 @@ index 6778ce9..fe20bdb 100644
              write(l.hc_ffn_mix, l.hc_ffn_write, cur);
          }
          cb(streams, "l_out", il);
-@@ -289,14 +341,135 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
+@@ -289,14 +341,143 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
      auto * q = ggml_reshape_3d(ctx0, build_lora_mm(l.wq, x), n_embd_head_k, n_head, n_tokens);
      auto * k = ggml_reshape_3d(ctx0, build_lora_mm(l.wk, x), n_embd_head_k, hparams.n_head_kv(il), n_tokens);
      auto * v = ggml_reshape_3d(ctx0, build_lora_mm(l.wv, x), n_embd_head_v, hparams.n_head_kv(il), n_tokens);
@@ -8325,6 +8334,14 @@ index 6778ce9..fe20bdb 100644
 +        ggml_build_forward_expand(gf, list);
 +    } else if (!all) {
 +        rows = attn->mctx->build_rows_load(ctx0, stored, picks, 0, n_top*n_tokens, n_top*n_tokens, il);
++        if (n_tokens <= 16) {
++            // a list too, so the numbers are those of one token
++            if (!in_order) {
++                in_order = ggml_cast(ctx0, ggml_arange(ctx0, 0.0f, float(n_top*n_tokens), 1.0f), GGML_TYPE_I32);
++                in_order = ggml_reshape_2d(ctx0, in_order, n_top, n_tokens);
++            }
++            list = in_order;
++        }
 +    } else {
 +        rows = attn->mctx->build_rows_load(ctx0, stored, nullptr, first, n_kv, many ? n_cells : n_kv, il);
 +        list = picks;
@@ -8378,7 +8395,7 @@ index 6778ce9..fe20bdb 100644
      latent = build_moe_ffn(latent,
              l.ffn_gate_inp,
              l.ffn_up_exps,
-@@ -307,14 +480,11 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tens
+@@ -307,14 +488,11 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tens
              LLM_FFN_RELU_SQR, hparams.expert_weights_norm,
              hparams.expert_weights_scale,
              (llama_expert_gating_func_type) hparams.expert_gating_func,
@@ -8803,7 +8820,7 @@ index 6a9a0e1..87e2813 100644
  
          ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
 diff --git a/tests/test-llama-archs.cpp b/tests/test-llama-archs.cpp
-index 98713f1..4452c28 100644
+index 98713f1..f79d13f 100644
 --- a/tests/test-llama-archs.cpp
 +++ b/tests/test-llama-archs.cpp
 @@ -191,6 +191,7 @@ static void usage(char ** argv) {
@@ -9144,7 +9161,7 @@ index 98713f1..4452c28 100644
                      continue;
                  }
                  const llama_model_tensor_buft_override * overrides = dc.experts;
-@@ -1704,8 +1873,74 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
+@@ -1704,15 +1873,82 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                      }
                      if (dc.split_mode != LLAMA_SPLIT_MODE_TENSOR || llama_arch_supports_sm_tensor(arch)) {
                          test_executed = true;
@@ -9220,7 +9237,16 @@ index 98713f1..4452c28 100644
                          const double nmse_val = nmse(logits_cpu, logits_dev);
                          snprintf(nmse_str, sizeof(nmse_str), "(%.2e)", nmse_val);
                          status_nmse = "\033[1;32mOK\033[0m";
-@@ -1763,15 +1998,34 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
+                         const bool nemochonk_webgpu = arch == LLM_ARCH_NEMOCHONK && dc.devs.size() == 1 &&
+                             strcmp(ggml_backend_dev_name(dc.devs.front()), "WebGPU") == 0;
+                         // hrm_text repeats its stacks, which accumulates rounding error
+-                        const double nmse_max = arch == LLM_ARCH_HRM_TEXT || nemochonk_webgpu ? 5e-4 : 1e-4;
++                        // clover_moe has four layers here, not two: it rounds more
++                        const double nmse_max = arch == LLM_ARCH_HRM_TEXT || arch == LLM_ARCH_CLOVER_MOE || nemochonk_webgpu ? 5e-4 : 1e-4;
+                         if (nmse_val > nmse_max) {
+                             test_ok = false;
+                             status_nmse = "\033[1;31mFAIL\033[0m";
+@@ -1763,15 +1999,34 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
  
                          // the k-pool layout is updated in place when drafts are rejected
                          // TODO: the meta backend aborts with n_rs_seq > 0 (view of permuted tensor not implemented)
@@ -9258,7 +9284,7 @@ index 98713f1..4452c28 100644
                      }
  
                      if (llama_arch_supports_save(arch) && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
-@@ -1785,7 +2039,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
+@@ -1785,7 +2040,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                          GGML_ASSERT(file != nullptr);
  
                          {
@@ -9267,7 +9293,7 @@ index 98713f1..4452c28 100644
                              const std::vector<float> logits_roundtrip = get_logits(
                                  model_and_ctx_roundtrip.first.get(), model_and_ctx_roundtrip.second.get(), tokens, encode);
                              status_roundtrip = "\033[1;32mOK\033[0m";
-@@ -1818,6 +2072,11 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
+@@ -1818,6 +2073,11 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
          }
      }
  
@@ -9279,7 +9305,7 @@ index 98713f1..4452c28 100644
      if (n_tests == 0) {
          LOG("Summary: no tests executed\n");
      } else if (n_failed == 0) {
-@@ -2222,6 +2481,157 @@ static int test_llama4_rope_pattern(const size_t seed, const float stdev, const
+@@ -2222,6 +2482,180 @@ static int test_llama4_rope_pattern(const size_t seed, const float stdev, const
      return n_failed == 0 ? 0 : 1;
  }
  
@@ -9368,7 +9394,8 @@ index 98713f1..4452c28 100644
 +    }
 +
 +    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
-+    const std::vector<llama_token> tokens = get_tokens(n_fill + 1, n_vocab, seed);
++    const uint32_t n_answer = 12;
++    const std::vector<llama_token> tokens = get_tokens(n_fill + n_answer, n_vocab, seed);
 +    const uint32_t n_batch = llama_n_batch(ctx.get());
 +    const auto fill = [&](llama_context * lctx) {
 +        for (uint32_t i = 0; i < n_fill; i += n_batch) {
@@ -9422,6 +9449,28 @@ index 98713f1..4452c28 100644
 +        failed.push_back("restore of the context");
 +    }
 +    compare(probe(ctx.get()), "context");
++    // the tokens per pass do not change the numbers
++    const auto answer = [&](uint32_t n_pass) {
++        std::vector<float> res;
++        if (llama_state_seq_set_data(ctx.get(), seq.data(), seq.size(), 0) != seq.size()) {
++            failed.push_back("restore of the chat");
++        }
++        for (uint32_t i = 0; i < n_answer; i += n_pass) {
++            decode_range(ctx.get(), tokens.data() + n_fill + i, n_pass, n_fill + i, 0, true);
++            for (uint32_t j = 0; j < n_pass; j++) {
++                const float * logits = llama_get_logits_ith(ctx.get(), j);
++                res.insert(res.end(), logits, logits + n_vocab);
++            }
++        }
++        return res;
++    };
++    const std::vector<float> alone = answer(1);
++    for (const uint32_t n_pass : { 2, 3, 4, 6 }) {
++        const std::vector<float> got = answer(n_pass);
++        if (memcmp(got.data(), alone.data(), alone.size()*sizeof(float)) != 0) {
++            failed.push_back("passes of " + std::to_string(n_pass) + " tokens NMSE " + std::to_string(nmse(alone, got)));
++        }
++    }
 +    // the rows cannot stay on the device: an error
 +    ud.verbosity = LOG_LEVEL_OUTPUT;
 +    if (llama_state_seq_get_size_ext(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) != 0) {
@@ -9437,7 +9486,7 @@ index 98713f1..4452c28 100644
  static bool add_rpc_devices(const std::string & endpoints) {
      ggml_backend_reg_t rpc_reg = ggml_backend_reg_by_name("RPC");
      if (rpc_reg == nullptr) {
-@@ -2340,6 +2750,17 @@ int main(int argc, char ** argv) {
+@@ -2340,6 +2774,17 @@ int main(int argc, char ** argv) {
              }
          } else if (strcmp(argv[i], "--kv-shift") == 0) {
              kv_shift = true;
@@ -9455,7 +9504,7 @@ index 98713f1..4452c28 100644
          } else {
              LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
              usage(argv);
-@@ -2361,7 +2782,10 @@ int main(int argc, char ** argv) {
+@@ -2361,7 +2806,10 @@ int main(int argc, char ** argv) {
          if (kv_shift) {
              return test_kv_shift(arch_filter, seed, stdev, verbosity);
          }

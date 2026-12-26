@@ -29,6 +29,8 @@ ours="--dev-params reveries,gemv,gemm,fuse"
 [ ! -f "$LOGS/failed" ] && echo "all tests passed" && exit 0
 while read -r name; do
     echo "== $name"
-    tail -n 30 "$LOGS/$name"
+    grep -m 1 "using seed" "$LOGS/$name"
+    grep "FAIL" "$LOGS/$name" | head -n 30
+    tail -n 10 "$LOGS/$name"
 done < "$LOGS/failed"
 exit 1

@@ -1882,6 +1882,23 @@ int32_t common_io_engine_draft_copy(int32_t wish, int64_t bytes_per_token, int64
     return n < 3 ? 0 : (int32_t) std::min<int64_t>(n, IO_DRAFT_COPY); // fewer bring little
 }
 
+int32_t common_io_engine_fit_copy(int32_t n_copy, int32_t n_batch) {
+    return n_copy < n_batch ? n_copy : n_batch < 4 ? 0 : n_batch - 1;
+}
+
+// larger passes leave the cache, the CPU computes them
+void common_io_engine_fit(common_params & params, const llama_context * ctx) {
+    auto & io = params.io_engine;
+    if (!io.reveries || !io.idle.empty() || io.must_draft_copy || io.draft_copy <= 0) {
+        return;
+    }
+    const llama_io_engine_info info = llama_get_io_engine_info(ctx);
+    if (info.expert_slots > 0) {
+        io.draft_copy = params.speculative.draft.n_copy = common_io_engine_fit_copy(io.draft_copy, info.expert_batch);
+        io.why_draft_copy = io.draft_copy == 0 ? "the expert cache is too small for it" : "";
+    }
+}
+
 // the drafts of this model, before the other sizes
 static void io_plan_drafts(common_params & params, io_meter & meter, const common_io_need & first_need, const common_io_sizes & first) {
     auto & io   = params.io_engine;
@@ -2005,7 +2022,9 @@ static bool io_plan(common_params & params, const common_io_wish & wish, io_mete
     // the chats share the copied tokens, each needs its scores
     const int32_t n_outputs = params.n_outputs_max, n_outputs_per_seq = params.n_outputs_max_per_seq;
     const auto set_copy = [&](int32_t n) {
-        n = std::min(n, std::max(0, params.n_batch - params.n_parallel)); // a batch holds them
+        // a batch holds them, a ubatch two more
+        n = std::min({ n, params.n_batch - params.n_parallel, std::min(params.n_batch, params.n_ubatch) - 2 });
+        n = std::max(n, 0);
         io.draft_copy = params.speculative.draft.n_copy = n;
         if (n_outputs > 0) {
             params.n_outputs_max         = std::max(n_outputs, std::min(params.n_batch, params.n_parallel + n));
@@ -2013,6 +2032,7 @@ static bool io_plan(common_params & params, const common_io_wish & wish, io_mete
         }
     };
     const bool copy_auto = io.draft_copy < 0;
+    io.must_draft_copy = !copy_auto;
     io_plan_drafts(params, meter, need, IO_FIRST);
     set_copy(io.draft_copy);
 
@@ -2137,6 +2157,14 @@ void common_io_engine_plan(common_params & params) {
     if (params.no_host) {
         IO_WRN("%s", "--no-host is not used: reveries needs the experts in pinned memory, where the GPU can copy them from");
         params.no_host = false;
+    }
+
+    // llama.cpp keeps a draft and two more tokens in one ubatch
+    const int32_t n_draft = (int32_t) params.speculative.need_n_rs_seq();
+    if (n_draft > 0 && std::min(params.n_batch, params.n_ubatch) < n_draft + 2) {
+        IO_WRN("--batch-size and --ubatch-size are too small for drafts of %d tokens, %d is used", n_draft, n_draft + 2);
+        params.n_batch  = std::max(params.n_batch,  n_draft + 2);
+        params.n_ubatch = std::max(params.n_ubatch, n_draft + 2);
     }
 
     static const common_params standard = common_params();

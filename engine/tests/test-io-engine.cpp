@@ -137,6 +137,8 @@ static void test_options() {
     CHECK(common_io_engine_draft_copy(-1, 17*MiB, 8*GiB) == 9, "a smaller GPU");
     CHECK(common_io_engine_draft_copy(-1, 109*MiB, 16*GiB) == 3, "109 MiB for a token");
     CHECK(common_io_engine_draft_copy(-1, 1*GiB, 16*GiB) == 0, "less than 3 are not worth it");
+    CHECK(common_io_engine_fit_copy(11, 32) == 11 && common_io_engine_fit_copy(11, 12) == 11 && common_io_engine_fit_copy(11, 8) == 7 &&
+            common_io_engine_fit_copy(11, 4) == 3 && common_io_engine_fit_copy(11, 3) == 0 && common_io_engine_fit_copy(0, 32) == 0, "as many as the cache holds");
     CHECK(common_io_engine_draft_copy(20, 1*GiB, 16*GiB) == 20 && common_io_engine_draft_copy(0, 0, 16*GiB) == 0, "as asked");
     // cpu-share: the batches that leave their experts to the CPU
     CHECK(common_io_engine_cpu_batch(128, 1300.0, 3000.0, 512) == 512, "much faster on the CPU");
