@@ -14,6 +14,7 @@
 #include <cinttypes>
 #include <cmath>
 #include <filesystem>
+#include <fstream>
 #include <cstring>
 #include <map>
 #include <numeric>
@@ -23,6 +24,7 @@
 #if defined(__linux__)
 #include <fcntl.h>
 #include <linux/magic.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
@@ -271,7 +273,7 @@ static const io_option io_options[] = {
     },
     {
         "ram-lock", "auto|on|off",
-        "lock the experts in pinned RAM, so that the system does not swap or move them while the GPU reads them (a move stops the GPU). auto: on where the lock limit allows it (ulimit -l)",
+        "lock the experts in pinned RAM, and after loading all buffers, so that the system does not swap or move them while the GPU reads them (a move stops the GPU). Saved chats are not locked. auto: on where the lock limit allows it (ulimit -l)",
         [](common_params_io_engine & io, const std::string & v) { return parse_switch(io.ram_lock, v); },
         [](const common_params_io_engine & io) { return std::string(switch_str(io.ram_lock)); },
     },
@@ -399,6 +401,8 @@ void common_io_engine_early(int argc, char ** argv) {
     setenv("ROC_ACTIVE_WAIT_TIMEOUT", "3000", 0);
     // with more than 1, each graph build maps new memory
     setenv("DEBUG_HIP_FORCE_GRAPH_QUEUES", "1", 0);
+    // else copies map saved chats, which Linux may move later
+    setenv("GPU_PINNED_MIN_XFER_SIZE", "65536", 0);
 #endif
 }
 
@@ -2143,6 +2147,51 @@ static bool io_plan(common_params & params, const common_io_wish & wish, io_mete
     return true;
 }
 
+// locks the private memory in use, but no mapped files,
+// and returns how much of this process is locked now
+static int64_t io_lock_memory() {
+    int64_t res = 0;
+#if defined(__linux__) && defined(MLOCK_ONFAULT)
+    std::vector<std::pair<uintptr_t, uintptr_t>> areas;
+    std::ifstream maps("/proc/self/maps");
+    for (std::string line; std::getline(maps, line);) {
+        uintptr_t first, last;
+        unsigned long inode;
+        char perms[5];
+        if (sscanf(line.c_str(), "%" SCNxPTR "-%" SCNxPTR " %4s %*s %*s %lu", &first, &last, perms, &inode) == 4 &&
+                inode == 0 && strcmp(perms, "rw-p") == 0) {
+            areas.push_back({ first, last });
+        }
+    }
+    for (const auto & area : areas) {
+        mlock2((void *) area.first, area.second - area.first, MLOCK_ONFAULT); // unused pages when they are used
+    }
+    std::ifstream sums("/proc/self/smaps_rollup");
+    for (std::string line; std::getline(sums, line);) {
+        long long kib;
+        if (sscanf(line.c_str(), "Locked: %lld", &kib) == 1) {
+            res = kib*1024;
+        }
+    }
+#endif
+    return res;
+}
+
+void common_io_engine_settle(const common_params & params, const std::vector<llama_context *> & ctxs) {
+    const auto & io = params.io_engine;
+    if (!io.reveries || !io.idle.empty()) {
+        return;
+    }
+    for (llama_context * ctx : ctxs) {
+        if (ctx != nullptr) {
+            llama_io_engine_settle(ctx);
+        }
+    }
+    if (io.ram_lock == COMMON_IO_ON) {
+        IO_INF("%s of this process locked in RAM", size_str(io_lock_memory()).c_str());
+    }
+}
+
 void common_io_engine_plan(common_params & params) {
     auto & io = params.io_engine;
     for (const auto & text : io.warnings) {
@@ -2444,6 +2493,36 @@ static std::vector<llama_token> io_tune_tokens(llama_context * ctx) {
     return tokens;
 }
 
+// a batch that starts a chat: its ms, 0 = failed
+static double io_tune_batch(llama_context * ctx, const std::vector<llama_token> & tokens, uint32_t n) {
+    llama_memory_clear(llama_get_memory(ctx), true);
+    common_batch batch(ctx);
+    for (uint32_t i = 0; i < n; i++) {
+        batch.add(tokens[i % tokens.size()], i, 0, i == n - 1);
+    }
+    llama_synchronize(ctx);
+    const int64_t t0 = ggml_time_us();
+    const int32_t ret = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+    llama_synchronize(ctx);
+    return ret == 0 ? (ggml_time_us() - t0)/1000.0 : 0.0;
+}
+
+// loads the kernels for prompts: ROCm takes RAM for them when
+// they are first used, and only what is there can be locked
+static void io_tune_prompt(const common_params & params, llama_context * ctx) {
+    if (params.io_engine.ram_lock != COMMON_IO_ON || !params.warmup || llama_model_has_encoder(llama_get_model(ctx))) {
+        return;
+    }
+    const std::vector<llama_token> tokens = common_tokenize(ctx, tune_text, true, false);
+    if (tokens.empty()) {
+        return;
+    }
+    io_tune_batch(ctx, tokens, std::min<uint32_t>({ 128, llama_n_ubatch(ctx), llama_n_ctx_seq(ctx) }));
+    llama_memory_clear(llama_get_memory(ctx), true);
+    llama_synchronize(ctx);
+    llama_perf_context_reset(ctx);
+}
+
 // reads the text token by token: ms per token, 0 = failed
 static double io_tune_read(llama_context * ctx, const std::vector<llama_token> & tokens) {
     std::vector<double> ms;
@@ -2581,29 +2660,18 @@ static void io_tune_cpu_batch(common_params & params, llama_context * ctx) {
         skip = "not possible with this model";
     }
     const int64_t t_start = ggml_time_us();
-    llama_memory_t mem = llama_get_memory(ctx);
-    // ms of a batch that starts a chat
     auto run = [&](uint32_t n_tokens, uint32_t cpu_batch) {
         llama_set_io_engine_cpu_batch(ctx, cpu_batch);
-        llama_memory_clear(mem, true);
-        common_batch batch(ctx);
-        for (uint32_t i = 0; i < n_tokens; i++) {
-            batch.add(tokens[i % tokens.size()], i, 0, i == n_tokens - 1);
-        }
-        llama_synchronize(ctx);
-        const int64_t t0 = ggml_time_us();
-        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
-            skip = "a decode failed";
-        }
-        llama_synchronize(ctx);
-        return (ggml_time_us() - t0)/1000.0;
+        const double ms = io_tune_batch(ctx, tokens, n_tokens);
+        skip = ms > 0.0 ? skip : "a decode failed";
+        return ms;
     };
     double cpu_ms = 0.0, copy_ms = 0.0;
     if (skip.empty()) {
         run(n/2, n);
         cpu_ms  = run(n, n);
         copy_ms = run(n, 0);
-        llama_memory_clear(mem, true);
+        llama_memory_clear(llama_get_memory(ctx), true);
         llama_synchronize(ctx);
         llama_perf_context_reset(ctx);
     }
@@ -2814,6 +2882,7 @@ static void io_tune_lookup(common_params & params, llama_context * ctx) {
 
 void common_io_engine_tune(common_params & params, llama_context * ctx) {
     if (params.io_engine.reveries && params.io_engine.idle.empty() && ctx != nullptr) {
+        io_tune_prompt(params, ctx);
         io_tune_lookup(params, ctx);
         io_tune_cpu_batch(params, ctx);
         io_tune_second(params, ctx);

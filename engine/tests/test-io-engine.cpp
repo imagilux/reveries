@@ -1,15 +1,24 @@
 // options and plan of --io-engine, without a model or a GPU
 
+#include "common.h"
 #include "io-engine.h"
 
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
 #include <cstdio>
+#include <fstream>
 #include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#if defined(__linux__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
 
 static int n_failed = 0;
 
@@ -830,6 +839,56 @@ static void test_random(size_t n) {
     }
 }
 
+#if defined(__linux__)
+// is the memory at this address locked?
+static bool is_locked(const void * p) {
+    bool here = false;
+    std::ifstream areas("/proc/self/smaps");
+    for (std::string line; std::getline(areas, line);) {
+        uintptr_t first, last;
+        if (sscanf(line.c_str(), "%" SCNxPTR "-%" SCNxPTR " ", &first, &last) == 2) {
+            here = first <= (uintptr_t) p && (uintptr_t) p < last;
+        } else if (here && line.rfind("VmFlags:", 0) == 0) {
+            return line.find(" lo") != std::string::npos;
+        }
+    }
+    return false;
+}
+#endif
+
+// the end of loading locks what is in use, but no files
+static void test_settle() {
+#if defined(__linux__) && defined(MLOCK_ONFAULT)
+    rlimit limit;
+    if (getrlimit(RLIMIT_MEMLOCK, &limit) != 0 || limit.rlim_cur != RLIM_INFINITY) {
+        printf("settle: skipped, it needs ulimit -l unlimited\n");
+        return;
+    }
+    const int fd = open("/proc/self/exe", O_RDONLY);
+    const auto map = [](int file) {
+        return mmap(nullptr, MiB, PROT_READ | PROT_WRITE, MAP_PRIVATE | (file < 0 ? MAP_ANONYMOUS : 0), file, 0);
+    };
+    for (const char * lock : { "off", "on" }) {
+        common_params params;
+        params.io_engine = common_io_engine_parse(std::string("reveries,ram-lock=") + lock);
+        const bool on = params.io_engine.ram_lock == COMMON_IO_ON;
+        void * mine = map(-1);
+        void * file = map(fd);
+        common_io_engine_settle(params, {});
+        void * late = map(-1);
+        CHECK(mine != MAP_FAILED && file != MAP_FAILED && late != MAP_FAILED, "mmap");
+        CHECK(is_locked(mine) == on, "ram-lock=%s, memory in use", lock);
+        CHECK(!is_locked(file),      "ram-lock=%s, a mapped file", lock);
+        CHECK(!is_locked(late),      "ram-lock=%s, later memory", lock);
+        for (void * p : { mine, file, late }) {
+            munmap(p, MiB);
+        }
+    }
+    munlockall();
+    close(fd);
+#endif
+}
+
 int main() {
     test_options();
     test_second_gpu();
@@ -838,6 +897,7 @@ int main() {
     test_pseudo_moe();
     test_kv_file();
     test_ram_max();
+    test_settle();
     test_random(200000);
     if (n_failed > 0) {
         printf("%d checks failed\n", n_failed);

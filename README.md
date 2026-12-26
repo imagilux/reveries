@@ -22,7 +22,7 @@ Example: Mistral 5 Nano (53 GB) on an RX 9070 XT (16 GB) writes 59 tokens per se
 - **CPU help on slow links:** the CPU computes the missing experts, and all those of short prompts, instead of copying them (`cpu-share`).
 - **A second GPU with a slow link** keeps experts that the first one often misses, and computes them there (`second-gpu`).
 - **Drafts that pay off:** with a draft head, each step checks only as many guessed tokens as are worth their time (`draft-depth`), copies text that the chat repeats (`draft-copy`), and guesses with less work (`draft-vocab`, `draft-pass`).
-- **Experts locked in RAM**, so the system can't swap or move them while the GPU reads them (`ram-lock`).
+- **Experts and buffers locked in RAM**, so the system can't swap or move them. Each move of memory that the GPU uses would stop it for a moment (`ram-lock`).
 - **Small GPUs:** experts are copied one tensor at a time, so 8 GB cards fit.
 - **Kernels tuned for RDNA4:** decode, prompts and fused steps (`gemv`, `gemm`, `fuse`).
 

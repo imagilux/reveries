@@ -113,6 +113,9 @@ void common_io_engine_report(const common_params & params, const llama_context *
 // after the warm-up: tries the choices, keeps the fastest
 void common_io_engine_tune(common_params & params, llama_context * ctx);
 
+// all models are loaded: what the GPU reads stays in place
+void common_io_engine_settle(const common_params & params, const std::vector<llama_context *> & ctxs);
+
 
 // what the PC has
 struct common_io_pc {

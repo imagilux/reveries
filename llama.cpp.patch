@@ -2849,7 +2849,7 @@ index a6b6bff..21a50e1 100644
  bool llm_arch_supports_mixed_batch(const llm_arch & arch);
  bool llm_arch_mmid_down_bf16(const llm_arch & arch);
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index ec6e84e..282d2ad 100644
+index ec6e84e..fa40ffd 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -1,4 +1,5 @@
@@ -3173,7 +3173,7 @@ index ec6e84e..282d2ad 100644
      void write(const void * /* src */, size_t size) override {
          size_written += size;
      }
-@@ -4532,6 +4678,141 @@ void llama_context::perf_reset() {
+@@ -4532,6 +4678,151 @@ void llama_context::perf_reset() {
      // note: the reallocation counters are not reset - they track the lifetime totals for this context
  }
  
@@ -3278,6 +3278,16 @@ index ec6e84e..282d2ad 100644
 +    }
 +}
 +
++void llama_context::io_engine_settle() {
++    if (!cparams.io.reveries) {
++        return;
++    }
++    sched_reserve();
++    // one chat checks its longest draft, the others write
++    const uint32_t n = cparams.n_seq_max - 1 + std::min<uint32_t>(cparams.n_outputs_max_per_seq, 64);
++    output_reserve(std::min(n, cparams.n_outputs_max));
++}
++
 +void llama_context::set_io_engine_second_gpu(bool value) {
 +    if (moe_cache) {
 +        synchronize();
@@ -3315,7 +3325,7 @@ index ec6e84e..282d2ad 100644
  llama_memory_breakdown llama_context::memory_breakdown() const {
      std::map<ggml_backend_buffer_type_t, llama_memory_breakdown_data> ret;
      for (const auto & [buft, size] : model.memory_breakdown()) {
-@@ -4814,6 +5095,34 @@ void llama_context::opt_epoch(
+@@ -4814,6 +5105,34 @@ void llama_context::opt_epoch(
  // interface implementation
  //
  
@@ -3350,7 +3360,7 @@ index ec6e84e..282d2ad 100644
  llama_context_params llama_context_default_params() {
      llama_context_params result = {
          /*.n_ctx                       =*/ 512,
-@@ -4843,6 +5152,7 @@ llama_context_params llama_context_default_params() {
+@@ -4843,6 +5162,7 @@ llama_context_params llama_context_default_params() {
          /*.type_v                      =*/ GGML_TYPE_F16,
          /*.moe_cache_size              =*/ 0,
          /*.moe_cache_cpu_share         =*/ 0.0f,
@@ -3358,7 +3368,7 @@ index ec6e84e..282d2ad 100644
          /*.abort_callback              =*/ nullptr,
          /*.abort_callback_data         =*/ nullptr,
          /*.embeddings                  =*/ false,
-@@ -5600,6 +5910,42 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
+@@ -5600,6 +5920,46 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
      return ctx->memory_breakdown();
  }
  
@@ -3390,6 +3400,10 @@ index ec6e84e..282d2ad 100644
 +    ctx->set_io_engine_cpu_batch(value);
 +}
 +
++void llama_io_engine_settle(struct llama_context * ctx) {
++    ctx->io_engine_settle();
++}
++
 +void llama_set_io_engine_second_gpu(struct llama_context * ctx, bool value) {
 +    ctx->set_io_engine_second_gpu(value);
 +}
@@ -3401,7 +3415,7 @@ index ec6e84e..282d2ad 100644
  llama_test_moe_cache_borrow_info llama_test_get_moe_cache_borrow_info(const struct llama_context * ctx, ggml_backend_dev_t dev) {
      return ctx->moe_cache_borrow_info(dev);
  }
-@@ -5608,6 +5954,10 @@ size_t llama_get_moe_cache_borrow_size(const struct llama_context * ctx, ggml_ba
+@@ -5608,6 +5968,10 @@ size_t llama_get_moe_cache_borrow_size(const struct llama_context * ctx, ggml_ba
      return ctx->moe_cache_borrow_size(dev);
  }
  
@@ -3413,10 +3427,10 @@ index ec6e84e..282d2ad 100644
      return ctx->sched_shareable();
  }
 diff --git a/src/llama-context.h b/src/llama-context.h
-index 7d6d326..34d02d2 100644
+index 7d6d326..c0f2bb3 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
-@@ -217,6 +217,18 @@ struct llama_context {
+@@ -217,6 +217,19 @@ struct llama_context {
  
      llama_memory_breakdown memory_breakdown() const;
  
@@ -3426,6 +3440,7 @@ index 7d6d326..34d02d2 100644
 +    void set_io_engine_cache_routing(float value);
 +    void set_io_engine_second_gpu(bool value);
 +    void set_io_engine_cpu_batch(uint32_t value);
++    void io_engine_settle();
 +    bool set_output_part(int32_t n_first, const llama_token * ids, int32_t n_ids);
 +    void set_guess_fetch(bool value);
 +    void set_second_always(bool value);
@@ -3435,7 +3450,7 @@ index 7d6d326..34d02d2 100644
      llama_test_moe_cache_borrow_info moe_cache_borrow_info(ggml_backend_dev_t dev) const;
  
      size_t moe_cache_borrow_size(ggml_backend_dev_t dev) const;
-@@ -405,6 +417,8 @@ private:
+@@ -405,6 +418,8 @@ private:
  
      sampling_info sampling;
  
@@ -3458,7 +3473,7 @@ index c52bb44..a0b3885 100644
      bool embeddings_layer_inp_dev;  // write enabled layer inputs to a device buffer instead of host
      bool embeddings_layer_inp_attn; // extract the input of the layer's attention instead of the layer input
 diff --git a/src/llama-ext.h b/src/llama-ext.h
-index 72fd4fd..446c0df 100644
+index 72fd4fd..03a452c 100644
 --- a/src/llama-ext.h
 +++ b/src/llama-ext.h
 @@ -124,6 +124,7 @@ struct llama_device_memory_data {
@@ -3469,7 +3484,7 @@ index 72fd4fd..446c0df 100644
  LLAMA_API int32_t llama_model_n_devices(const struct llama_model * model);
  
  // bytes of the host tensors that are read on demand from the mapped file (--lazy-mode), whatever the load mode
-@@ -144,10 +145,80 @@ LLAMA_API uint32_t llama_model_moe_cache_borrow_n_tokens(const struct llama_mode
+@@ -144,10 +145,83 @@ LLAMA_API uint32_t llama_model_moe_cache_borrow_n_tokens(const struct llama_mode
  // for a model that is loaded without allocations: of those that it would keep there
  LLAMA_API size_t llama_get_moe_cache_borrow_size(const struct llama_context * ctx, ggml_backend_dev_t dev);
  
@@ -3534,6 +3549,9 @@ index 72fd4fd..446c0df 100644
 +LLAMA_API void llama_set_io_engine_cache_routing (struct llama_context * ctx, float value);
 +LLAMA_API void llama_set_io_engine_second_gpu    (struct llama_context * ctx, bool value);
 +LLAMA_API void llama_set_io_engine_cpu_batch     (struct llama_context * ctx, uint32_t value); // at most that of the params
++
++// all is set up: reserves what the first chat needs
++LLAMA_API void llama_io_engine_settle(struct llama_context * ctx);
 +
 +// for draft models: score only the first n_first tokens and
 +// these ids (always as many), the others get -inf
@@ -9743,7 +9761,7 @@ index 05ace5c..62f95ef 100644
  
      int n_ok   = 0;
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index c7ce06a..c7f8814 100644
+index c7ce06a..3b5b26c 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -712,6 +712,8 @@ struct server_slot {
@@ -9802,7 +9820,16 @@ index c7ce06a..c7f8814 100644
                  spec.reset(common_speculative_init(params_base.speculative, params_base.n_parallel));
              } catch (const std::exception & e) {
                  SRV_ERR("failed to initialize speculative decoding context: %s\n", e.what());
-@@ -4072,6 +4081,8 @@ private:
+@@ -1796,6 +1805,8 @@ private:
+         model_aliases = params_base.model_alias;
+         model_tags    = params_base.model_tags;
+ 
++        common_io_engine_settle(params_base, { ctx_tgt, ctx_dft });
++
+         // propagate new defaults back to caller
+         params = params_base;
+ 
+@@ -4072,6 +4083,8 @@ private:
  
                  SLT_WRN(slot, "slot context shift, n_keep = %d, n_left = %d, n_discard = %d\n", n_keep, n_left, n_discard);
  
@@ -9811,7 +9838,7 @@ index c7ce06a..c7f8814 100644
                  slot.mem.seq_rm (slot.id, n_keep            , n_keep + n_discard);
                  slot.mem.seq_add(slot.id, n_keep + n_discard, slot.prompt.tokens.pos_next(), -n_discard);
  
-@@ -4129,7 +4140,11 @@ private:
+@@ -4129,7 +4142,11 @@ private:
                  const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
                  const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
  
@@ -9824,7 +9851,7 @@ index c7ce06a..c7f8814 100644
  
                  if (n_draft_max > 0) {
                      GGML_ASSERT(slot.can_speculate());
-@@ -4198,7 +4213,8 @@ private:
+@@ -4198,7 +4215,8 @@ private:
                      GGML_ASSERT(ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
                  }
  
@@ -9834,7 +9861,7 @@ index c7ce06a..c7f8814 100644
                      GGML_ABORT("failed to remove sequence %d\n", slot.id);
                  }
              }
-@@ -4944,7 +4960,7 @@ private:
+@@ -4944,7 +4962,7 @@ private:
  
          // TODO @ngxson : dft model may have different n_embd than the tgt model, so we check & reject if that's the case
          // this case is not currently used by any models, but may need to be supported in the future
