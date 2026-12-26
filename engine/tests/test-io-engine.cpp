@@ -530,6 +530,16 @@ static void test_known() {
             const auto off = decide(w, pc, f);
             CHECK(!off.sizes.ram_lock && off.why_ram_lock == "switched off" && off.warnings.empty(), "%s", join(off.warnings).c_str());
         }
+        {
+            // the free RAM is in small pieces: no huge pages
+            common_io_pc pieces = pc;
+            pieces.ram_huge = 40*GiB;
+            fake fp { nano, pieces };
+            CHECK(!plan.sizes.small_pages && decide(open, pieces, fp).sizes.small_pages, "40 GiB in large blocks");
+            pieces.ram_huge = 56*GiB;
+            fake fq { nano, pieces };
+            CHECK(!decide(open, pieces, fq).sizes.small_pages, "56 GiB in large blocks");
+        }
 
         // a size that is given comes before one that is not
         common_io_wish w = open;

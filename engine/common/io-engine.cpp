@@ -25,6 +25,7 @@
 #include <fcntl.h>
 #include <linux/magic.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
@@ -1059,6 +1060,8 @@ struct io_planner {
         if (wish.io.ram_lock == COMMON_IO_ON && !s.ram_lock) {
             warn("ram-lock=on is not possible: " + plan.why_ram_lock);
         }
+        // else Linux moves and swaps to make large blocks
+        s.small_pages = in_ram > 0 && pc.ram_huge >= 0 && pc.ram_huge < in_ram + need.ram_context + need.ram_compute;
         const bool pinned = !s.mapped || s.expert_ram > 0;
         if (!pinned && s.prefetch_prompt) {
             s.prefetch_prompt = false;
@@ -1755,6 +1758,17 @@ common_io_pc io_find_pc(const common_params & params, const io_meter & meter, co
     };
     pc.vm_move_locked = read_int("/proc/sys/vm/compact_unevictable_allowed");
     pc.vm_compact_bg  = read_int("/proc/sys/vm/compaction_proactiveness");
+    // Node 0, zone Normal, then the free blocks of 1, 2, 4... pages
+    std::ifstream blocks("/proc/buddyinfo");
+    for (std::string line; std::getline(blocks, line);) {
+        std::istringstream words(line);
+        std::string word;
+        words >> word >> word >> word >> word;
+        int64_t size = sysconf(_SC_PAGESIZE);
+        for (int64_t n; words >> n; size *= 2) {
+            pc.ram_huge = std::max<int64_t>(pc.ram_huge, 0) + (size >= 2*MiB ? n*size : 0);
+        }
+    }
 #endif
     return pc;
 }
@@ -2126,6 +2140,14 @@ static bool io_plan(common_params & params, const common_io_wish & wish, io_mete
                                              : "the experts are not locked in RAM: Linux can swap or move them while the GPU reads them");
         }
     }
+
+#if defined(__linux__)
+    // for good: later buffers would make Linux swap as well
+    if (plan.idle.empty() && plan.sizes.small_pages && prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0) == 0) {
+        IO_INF("no huge pages, loading takes some seconds longer: only %s of RAM are free in blocks of 2 MiB, Linux could swap to make more",
+            size_str(pc.ram_huge).c_str());
+    }
+#endif
 
     io.state                = std::make_shared<common_io_engine_state>(common_io_engine_state { params, wish, facts, pc });
     io.planned              = true;

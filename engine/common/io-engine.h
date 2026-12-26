@@ -128,6 +128,7 @@ struct common_io_pc {
     bool    gpu_shares_ram = false; // an integrated GPU
     bool    gpu_lookup     = false; // the GPUs look up experts faster than the CPU
     int64_t ram            = 0;     // bytes available, 0 = unknown
+    int64_t ram_huge       = -1;    // bytes free in blocks of 2 MiB or more, -1 = unknown
     bool    two_queues     = true;  // the GPUs copy and compute at the same time
     bool    pinned         = true;  // the GPUs can copy from pinned RAM on their own
     int64_t pinned_max     = 0;     // bytes of RAM that the GPU driver can pin, 0 = no limit
@@ -211,6 +212,7 @@ struct common_io_sizes {
     int64_t expert_cached = 0;  // the driver pins no more: bytes for the page cache
     int64_t prompt_ram = 0;     // bytes for the prompts that the server keeps
     bool    ram_lock   = false; // the experts in pinned RAM are locked
+    bool    small_pages = false; // no huge pages: too few large blocks are free
 };
 
 // what the user gave, 0 or false if it is open
