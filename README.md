@@ -25,6 +25,7 @@ Example: Mistral 5 Nano (53 GB) on an RX 9070 XT (16 GB) writes 59 tokens per se
 - **Experts and buffers locked in RAM**, so the system can't swap or move them. Each move of memory that the GPU uses would stop it for a moment (`ram-lock`).
 - **Small GPUs:** experts are copied one tensor at a time, so 8 GB cards fit.
 - **Kernels tuned for RDNA4:** decode, prompts and fused steps (`gemv`, `gemm`, `fuse`).
+- **Vulkan, too:** weight streaming with copies ahead also works in a Vulkan build (`-DGGML_VULKAN=ON`). There, Mistral 5 Nano writes 38 tokens per second instead of 26 with plain llama.cpp. KV paging and the tuned kernels need ROCm.
 
 ## Speed and accuracy
 

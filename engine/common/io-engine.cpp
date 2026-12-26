@@ -471,6 +471,7 @@ llama_io_engine_params common_io_engine_to_llama(const common_params_io_engine &
     res.kv_ram          = (float) io.kv_share;
     res.kv_dir          = io.kv_dir.empty() ? nullptr : io.kv_dir.c_str();
     res.expert_ram      = (size_t) std::max<int64_t>(io.expert_ram, 0);
+    res.expert_cached   = (size_t) std::max<int64_t>(io.expert_cached, 0);
     res.ram_max         = (size_t) std::max<int64_t>(io.ram_cap, 0);
     res.expert_heat     = io.expert_heat.empty() ? nullptr : io.expert_heat.c_str();
     res.gemv            = io.gemv != COMMON_IO_OFF;
@@ -1018,8 +1019,11 @@ struct io_planner {
                 wish.io.ram_max > 0 ? cap_why(free, "the experts") : "not all the experts fit in the RAM"));
         }
         s.expert_ram = s.mapped ? limit : 0;
+        // the page cache takes what the driver does not pin
+        const int64_t left_ram = std::min(free - (wish.io.ram_max > 0 ? 0 : mapped), part ? asked : experts);
+        s.expert_cached = s.expert_ram > 0 && s.expert_ram == most ? std::max<int64_t>(left_ram - most, 0) : 0;
         // only a limit that is given lets them cross what is free
-        if (const int64_t taken = (s.mapped ? s.expert_ram : experts) + need.ram_context; known && wish.io.ram_max >= 0 && taken > ram_free(need)) {
+        if (const int64_t taken = (s.mapped ? s.expert_ram + s.expert_cached : experts) + need.ram_context; known && wish.io.ram_max >= 0 && taken > ram_free(need)) {
             warn("the experts and the KV cache take " + size_str(taken) + " of RAM, more than the " + size_str(std::max<int64_t>(ram_free(need), 0)) +
                 " that are free (ram-max=" + (wish.io.ram_max > 0 ? size_str(wish.io.ram_max) : std::string("off")) + "): the system can swap or stop programs");
         }
@@ -1054,7 +1058,7 @@ struct io_planner {
         // what is left for the prompts
         s.prompt_ram = wish.prompt_ram;
         if (known && wish.prompt_ram > prompt_ram_min) {
-            const int64_t used = s.mapped ? std::min(s.expert_ram, experts) : experts;
+            const int64_t used = s.mapped ? std::min(s.expert_ram + s.expert_cached, experts) : experts;
             const int64_t left = std::max(pc.ram - rest - used - ram_reserve, prompt_ram_min);
             if (wish.prompt_ram > left) {
                 if (wish.prompt_ram_given) {
@@ -1333,6 +1337,7 @@ void io_apply(common_params & params, const common_io_sizes & s, const common_io
     io.lookup_gpu      = s.lookup_gpu      ? COMMON_IO_ON : COMMON_IO_OFF;
     io.lookup_both     = s.lookup_gpu && s.prefetch_token;
     io.expert_ram      = s.expert_ram;
+    io.expert_cached   = s.expert_cached;
     io.ram_lock        = s.ram_lock ? COMMON_IO_ON : COMMON_IO_OFF;
 }
 
@@ -1692,8 +1697,10 @@ common_io_pc io_find_pc(const common_params & params, const io_meter & meter, co
         if ((reg != "CUDA" && reg != "ROCm") || ggml_backend_dev_host_buffer_type(dev) == nullptr) {
             size_t ram_free, ram_total;
             ggml_backend_dev_memory(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), &ram_free, &ram_total);
-            pc.two_queues = false;
-            pc.pinned     = false;
+            auto * copy_queue = (bool (*)(ggml_backend_dev_t)) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_dev_copy_queue");
+            const bool copies = copy_queue != nullptr && copy_queue(dev) && ggml_backend_dev_host_buffer_type(dev) != nullptr;
+            pc.two_queues = pc.two_queues && copies;
+            pc.pinned     = pc.pinned && copies;
             pc.pinned_max = std::max<int64_t>((int64_t) ram_total/2 - 2*GiB, 1);
         }
         pc.gpu_lookup = pc.gpu_lookup && reg == "CUDA";
@@ -2128,6 +2135,7 @@ static bool io_plan(common_params & params, const common_io_wish & wish, io_mete
         io.prefetch_prompt    = COMMON_IO_OFF;
         io.lookup_gpu         = COMMON_IO_OFF;
         io.expert_ram         = 0;
+        io.expert_cached      = 0;
         if (plan.reset) {
             params.n_ctx        = 0;
             params.n_ubatch     = standard.n_ubatch;
@@ -2311,9 +2319,11 @@ bool common_io_engine_retry_context(common_params & params, llama_context_params
             pc.kv_why   = io.n_retry == 1 ? st.pc.kv_why   : "the context could not be created with it";
             const common_io_plan plan = common_io_engine_decide(st.wish, pc, st.model, [&](const common_io_sizes & s, common_io_need & n) { return meter.measure(s, n); });
             if (plan.idle.empty()) {
-                const int64_t expert_ram = io.expert_ram;
+                const int64_t expert_ram    = io.expert_ram;
+                const int64_t expert_cached = io.expert_cached;
                 io_apply(params, plan.sizes, st.wish);
                 io.expert_ram          = expert_ram;
+                io.expert_cached       = expert_cached;
                 io.ram_cap             = plan.ram_cap;
                 io.why_prefetch_prompt = plan.why_prefetch_prompt;
                 if (params.load_mode == LLAMA_LOAD_MODE_MMAP && expert_ram == 0) {
@@ -2406,8 +2416,10 @@ void common_io_engine_report(const common_params & params, const llama_context *
         lent > 0 ? (", and in " + size_str(lent) + " of the compute buffer while writing").c_str() : "");
     if (io.expert_ram > 0) {
         if (info.expert_ram > 0) {
-            const int64_t ram = (int64_t) info.expert_ram;
-            IO_INF("  %-16s %s", "expert-ram", ram < (int64_t) info.expert_bytes ? (size_str(ram) + ", the others are read from the drive").c_str() : "all");
+            const int64_t ram    = (int64_t) info.expert_ram;
+            const int64_t cached = (int64_t) info.expert_cached;
+            const std::string more = cached > 0 ? " that the GPU driver can pin, " + size_str(cached) + " more in the file cache" : "";
+            IO_INF("  %-16s %s", "expert-ram", ram < (int64_t) info.expert_bytes ? (size_str(ram) + more + (ram + cached < (int64_t) info.expert_bytes ? ", the others are read from the drive" : "")).c_str() : "all");
         } else {
             IO_WRN("  %-16s the system keeps in RAM what fits: %s", "expert-ram", info.why_expert_ram.c_str());
         }
@@ -2422,7 +2434,7 @@ void common_io_engine_report(const common_params & params, const llama_context *
         IO_WRN("  %-16s the system did not lock the experts in RAM, see the warning above", "ram-lock");
     }
     if (io.ram_cap > 0) {
-        const int64_t experts = info.expert_ram > 0 ? (int64_t) info.expert_ram : params.load_mode == LLAMA_LOAD_MODE_MMAP ? 0 : (int64_t) info.expert_bytes;
+        const int64_t experts = info.expert_ram > 0 ? (int64_t) (info.expert_ram + info.expert_cached) : params.load_mode == LLAMA_LOAD_MODE_MMAP ? 0 : (int64_t) info.expert_bytes;
         IO_INF("  %-16s %s of %s: the experts and the KV cache in RAM%s", "ram-max", size_str(experts + kv_ram).c_str(), size_str(io.ram_cap).c_str(),
             io.ram_max > 0 ? ", given by hand" : "");
     } else {
@@ -2862,7 +2874,7 @@ static void io_tune_lookup(common_params & params, llama_context * ctx) {
         std::string list;
         for (size_t i = 0; i < choices.size(); i++) {
             list += string_format("%s%s %.2f", i ? ", " : "", choices[i].name.c_str(), median(choices[i].ms));
-            if (median(choices[i].ms) < 0.98*median(choices[best].ms)) {
+            if (median(choices[i].ms) < 0.95*median(choices[best].ms)) {
                 best = i;
             }
         }

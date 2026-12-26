@@ -1,14 +1,20 @@
 #include "llama-moe-ram.h"
 
+#include "llama-ext.h"
 #include "llama-impl.h"
 #include "llama-mmap.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <deque>
+#include <mutex>
 #include <numeric>
 #include <random>
+#include <thread>
 
 #if defined(__linux__)
 #include <linux/aio_abi.h>
@@ -38,12 +44,14 @@ struct llama_moe_ram::impl {
     static constexpr size_t  min_stages  = 32;
     static constexpr size_t  stage_share = 40;      // of the budget
     static constexpr size_t  buf_max     = 2ull*1024*1024*1024;
+    static constexpr size_t  spare_min   = 4ull*1024*1024*1024; // stays free beside the page cache
 
     struct file {
         const uint8_t * addr;
         size_t size;
         size_t align;
         std::unique_ptr<llama_file> f;
+        std::unique_ptr<llama_file> cached; // through the page cache
     };
 
     struct expert {
@@ -53,6 +61,7 @@ struct llama_moe_ram::impl {
         float   uses  = 0;
         double  last  = 0;
         double  heat  = 0;
+        bool    cached = false; // read through the page cache
     };
 
     struct place {
@@ -75,10 +84,13 @@ struct llama_moe_ram::impl {
         size_t    need;   // less at the end of the file
         uint8_t * buf;
         int32_t   want;   // what it belongs to
+        bool      cached; // through the page cache, buf may be null
     };
 
     ggml_backend_dev_t dev;
     size_t      budget;
+    size_t      cached_max = 0; // for the page cache, if direct reads are not possible
+    size_t      cached     = 0; // what it got
     std::string path_heat;
 
     std::vector<file>   files;
@@ -128,7 +140,7 @@ struct llama_moe_ram::impl {
     }
 
     // the reads of size bytes from src into buf
-    void add_io(std::vector<io> & ios, const uint8_t * src, size_t size, uint8_t * buf, int32_t want, size_t max) const {
+    void add_io(std::vector<io> & ios, const uint8_t * src, size_t size, uint8_t * buf, int32_t want, size_t max, bool cached) const {
         const file * f = find(src, size);
         GGML_ASSERT(f != nullptr);
         const size_t offs  = src - f->addr;
@@ -136,9 +148,23 @@ struct llama_moe_ram::impl {
         const size_t n     = GGML_PAD(offs - start + size, align);
         for (size_t i = 0; i < n; i += max) {
             const size_t m = std::min(max, n - i);
-            ios.push_back({ f, start + i, m, std::min(m, f->size - start - i), buf + i, want });
+            ios.push_back({ f, start + i, m, std::min(m, f->size - start - i), buf == nullptr ? nullptr : buf + i, want, cached });
         }
     }
+
+    // no direct reads into it (Vulkan): threads read and copy
+    struct job {
+        io     r;
+        size_t i;
+    };
+    std::vector<std::thread> readers;
+    std::mutex               mutex;
+    std::condition_variable  cv;
+    std::deque<job>          jobs;
+    std::vector<std::pair<size_t, bool>> done; // which read, did it work
+    std::atomic<size_t>      n_done{0};
+    size_t                   n_open = 0;       // submitted, not waited for
+    bool                     stop   = false;
 
     // a refused direct read goes through the page cache
     void read_mapped(const io & r, const char * why) {
@@ -149,6 +175,80 @@ struct llama_moe_ram::impl {
     }
 
 #if defined(__linux__)
+    static bool read_all(int fd, uint8_t * buf, size_t size, size_t need, size_t offs) {
+        for (size_t n = 0; n < need; ) {
+            const ssize_t res = pread(fd, buf + n, size - n, (off_t) (offs + n));
+            if (res <= 0 && !(res < 0 && errno == EINTR)) {
+                return false;
+            }
+            n += std::max<ssize_t>(res, 0);
+        }
+        return true;
+    }
+
+    // one large copy into pages that are new is 13 times slower
+    static void copy_pages(uint8_t * dst, const uint8_t * src, size_t size) {
+        for (size_t n = 0, m; n < size; n += m) {
+            m = std::min<size_t>(size - n, 4096 - ((uintptr_t) (dst + n) & 4095));
+            memcpy(dst + n, src + n, m);
+        }
+    }
+
+    void read_jobs() {
+        std::unique_ptr<uint8_t, void (*)(void *)> own((uint8_t *) aligned_alloc(std::max<size_t>(align, 4096), 4*chunk), free);
+        std::unique_lock<std::mutex> lk(mutex);
+        for (;;) {
+            cv.wait(lk, [this] { return stop || !jobs.empty(); });
+            if (stop) {
+                return;
+            }
+            const job j = jobs.front();
+            jobs.pop_front();
+            lk.unlock();
+            const io & r = j.r;
+            bool ok = true;
+            if (r.cached && r.buf != nullptr) {
+                ok = read_all(r.f->cached->file_id(), r.buf, r.need, r.need, r.offs);
+            } else {
+                const int fd = (r.cached ? r.f->cached : r.f->f)->file_id();
+                for (size_t n = 0; ok && n < r.need; n += 4*chunk) {
+                    const size_t need = std::min(r.need - n, 4*chunk);
+                    ok = own != nullptr && read_all(fd, own.get(), std::min(r.size - n, 4*chunk), need, r.offs + n);
+                    if (ok && r.buf != nullptr) {
+                        copy_pages(r.buf + n, own.get(), need);
+                    }
+                }
+            }
+            lk.lock();
+            done.emplace_back(j.i, ok);
+            n_done++;
+        }
+    }
+
+    // buf: pinned memory
+    void start_readers(uint8_t * buf) {
+        if (files.empty() || pread(files[0].f->file_id(), buf, align, 0) >= 0 || errno != EFAULT) {
+            return;
+        }
+        const int n = std::clamp((int) std::thread::hardware_concurrency()/2, 2, 8);
+        for (int i = 0; i < n; ++i) {
+            readers.emplace_back([this] { read_jobs(); });
+        }
+        LLAMA_LOG_INFO("%s: the drive cannot write to this pinned memory, %d threads copy the experts\n", __func__, n);
+    }
+
+    void stop_readers() {
+        {
+            std::lock_guard<std::mutex> lk(mutex);
+            stop = true;
+        }
+        cv.notify_all();
+        for (auto & t : readers) {
+            t.join();
+        }
+        readers.clear();
+    }
+
     bool io_init() {
         cbs.resize(n_io);
         for (int i = n_io - 1; i >= 0; --i) {
@@ -158,6 +258,7 @@ struct llama_moe_ram::impl {
     }
 
     void io_exit() {
+        stop_readers();
         if (ctx != 0) {
             syscall(SYS_io_destroy, ctx);
             ctx = 0;
@@ -166,6 +267,18 @@ struct llama_moe_ram::impl {
 
     // false if too many reads are in flight
     bool io_submit(const std::vector<io> & ios, size_t i) {
+        if (!readers.empty()) {
+            if (n_open >= (size_t) n_io) {
+                return false;
+            }
+            n_open++;
+            {
+                std::lock_guard<std::mutex> lk(mutex);
+                jobs.push_back({ ios[i], i });
+            }
+            cv.notify_one();
+            return true;
+        }
         if (cbs_free.empty()) {
             return false;
         }
@@ -201,6 +314,23 @@ struct llama_moe_ram::impl {
             return i;
         }
         const int64_t t0 = ggml_time_us();
+        if (!readers.empty()) {
+            while (n_done == 0) {
+                moe_ram_pause();
+            }
+            std::unique_lock<std::mutex> lk(mutex);
+            const auto [i, ok] = done.back();
+            done.pop_back();
+            n_done--;
+            lk.unlock();
+            n_open--;
+            st.wait_us += ggml_time_us() - t0;
+            st.bytes   += ios[i].size;
+            if (!ok) {
+                read_mapped(ios[i], "a failed read");
+            }
+            return i;
+        }
         for (;;) {
             io_event ev;
             timespec ts = { 0, 0 };
@@ -222,6 +352,7 @@ struct llama_moe_ram::impl {
 #else
     bool   io_init() { return false; }
     void   io_exit() {}
+    void   start_readers(uint8_t *) {}
     bool   io_submit(const std::vector<io> &, size_t) { return false; }
     size_t io_wait(const std::vector<io> &) { return 0; }
 #endif
@@ -313,10 +444,11 @@ bool llama_moe_ram_lock(void * base, size_t size) {
     return false;
 }
 
-llama_moe_ram::llama_moe_ram(ggml_backend_dev_t dev, size_t budget, std::string path_heat, bool lock) : pimpl(new impl()) {
+llama_moe_ram::llama_moe_ram(ggml_backend_dev_t dev, size_t budget, std::string path_heat, bool lock, size_t cached) : pimpl(new impl()) {
     pimpl->dev       = dev;
     pimpl->lock      = lock;
     pimpl->budget    = budget;
+    pimpl->cached_max = cached;
     pimpl->path_heat = std::move(path_heat);
 }
 
@@ -344,7 +476,7 @@ bool llama_moe_ram::add_file(const char * path, const uint8_t * addr, size_t siz
         return false;
     }
     pimpl->align = std::max(pimpl->align, align);
-    pimpl->files.push_back({ addr, size, align, std::move(f) });
+    pimpl->files.push_back({ addr, size, align, std::move(f), std::make_unique<llama_file>(path, "rb", false) });
     return true;
 }
 
@@ -411,6 +543,7 @@ bool llama_moe_ram::init() {
     if (data == nullptr) {
         return false;
     }
+    p.start_readers(data);
     for (size_t i = 0; i < n_stages; ++i) {
         p.stages.push_back({ data + i*p.stage_size, ggml_backend_event_new(p.dev), false });
     }
@@ -453,7 +586,22 @@ bool llama_moe_ram::init() {
         e.place = (int32_t) p.n_filled++;
         p.places[e.place].key = order[i];
         for (size_t k = 0; k < e.sizes.size(); ++k) {
-            p.add_io(ios, e.src[k], e.sizes[k], p.places[e.place].data + p.part_offs[k], 0, 4*impl::chunk);
+            p.add_io(ios, e.src[k], e.sizes[k], p.places[e.place].data + p.part_offs[k], 0, 4*impl::chunk, false);
+        }
+    }
+    // pinned memory is short: the page cache keeps the next ones
+    const size_t spare = llama_get_memory_available();
+    const size_t room  = p.readers.empty() || spare < impl::spare_min ? 0 : std::min(p.cached_max, spare - impl::spare_min);
+    for (size_t i = n; i < order.size(); ++i) {
+        auto & e = p.experts[order[i]];
+        const size_t size = std::accumulate(e.sizes.begin(), e.sizes.end(), (size_t) 0);
+        if (p.cached + size > room) {
+            break;
+        }
+        p.cached += size;
+        e.cached = true;
+        for (size_t k = 0; k < e.sizes.size(); ++k) {
+            p.add_io(ios, e.src[k], e.sizes[k], nullptr, 0, 4*impl::chunk, true);
         }
     }
     for (size_t i = 0, n_done = 0; n_done < ios.size(); ) {
@@ -466,6 +614,9 @@ bool llama_moe_ram::init() {
     const double s = (ggml_time_us() - t0)/1e6;
     LLAMA_LOG_INFO("%s: %zu of %zu experts in RAM, %.2f GiB, read in %.1f s (%.1f GB/s)%s, the others are read from the file when they are needed\n", __func__,
         p.places.size(), n_experts, p.places.size()*p.place_size/1024.0/1024.0/1024.0, s, p.st.bytes/s/1e9, p.experts[order[0]].heat > 0 ? ", the ones used most before" : "");
+    if (p.cached_max > 0) {
+        LLAMA_LOG_INFO("%s: %.2f GiB more in the page cache, %.2f GiB were available\n", __func__, p.cached/1024.0/1024.0/1024.0, spare/1024.0/1024.0/1024.0);
+    }
     if (p.locked > 0) {
         LLAMA_LOG_INFO("%s: %.2f GiB locked in RAM\n", __func__, p.locked/1024.0/1024.0/1024.0);
     }
@@ -475,6 +626,10 @@ bool llama_moe_ram::init() {
 
 size_t llama_moe_ram::locked() const {
     return pimpl->locked;
+}
+
+size_t llama_moe_ram::cached() const {
+    return pimpl->cached;
 }
 
 size_t llama_moe_ram::size() const {
@@ -543,7 +698,7 @@ void llama_moe_ram::upload(ggml_backend_t queue, const std::vector<range> & rang
             auto & pl = p.places[p.experts[r.key].place];
             if (pl.busy) {
                 const size_t n0 = ios.size();
-                p.add_io(ios, r.src, r.size, pl.data + p.part_offs[r.part], (int32_t) rest.size(), impl::chunk);
+                p.add_io(ios, r.src, r.size, pl.data + p.part_offs[r.part], (int32_t) rest.size(), impl::chunk, p.experts[r.key].cached);
                 left.push_back((int) (ios.size() - n0));
                 rest.push_back(i);
                 p.st.read += r.part == 0;
@@ -608,7 +763,7 @@ void llama_moe_ram::upload(ggml_backend_t queue, const std::vector<range> & rang
                     break;
                 }
                 const range & r = ranges[rest[n_next]];
-                p.add_io(ios, r.src, r.size, p.stages[free.back()].data, (int32_t) n_next, p.stage_size);
+                p.add_io(ios, r.src, r.size, p.stages[free.back()].data, (int32_t) n_next, p.stage_size, p.experts[r.key].cached);
                 GGML_ASSERT(ios.size() == n_next + 1);
                 if (!p.io_submit(ios, n_next)) {
                     ios.pop_back();

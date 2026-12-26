@@ -62,6 +62,7 @@ struct common_params_io_engine {
     ggml_backend_dev_t second_dev = nullptr; // a GPU that only computes experts
     int64_t second_size = 0;  // its memory for them
     int64_t ram_cap = 0;      // the limit for the experts and the KV cache in RAM, 0 = none
+    int64_t expert_cached = 0; // experts beside those in pinned RAM, in the page cache
     uint32_t cpu_batch = 0;   // cpu-share: batches up to this do not copy their experts either
     std::string idle;     // why there is nothing to move
     std::string why_kv_paging; // why these are off
@@ -203,6 +204,7 @@ struct common_io_sizes {
     bool    mapped     = false; // the model file is mapped
     bool    direct_io  = false; // no second copy of the file in the page cache
     int64_t expert_ram = 0;     // mapped: pinned bytes for the experts, 0 = none
+    int64_t expert_cached = 0;  // the driver pins no more: bytes for the page cache
     int64_t prompt_ram = 0;     // bytes for the prompts that the server keeps
     bool    ram_lock   = false; // the experts in pinned RAM are locked
 };

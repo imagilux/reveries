@@ -27,8 +27,8 @@ public:
         int32_t         part; // which of its tensors
     };
 
-    // budget in bytes, path_heat may be empty, lock: mlock
-    llama_moe_ram(ggml_backend_dev_t dev, size_t budget, std::string path_heat, bool lock = false);
+    // bytes: budget, cached (page cache); path_heat may be empty
+    llama_moe_ram(ggml_backend_dev_t dev, size_t budget, std::string path_heat, bool lock = false, size_t cached = 0);
     ~llama_moe_ram();
 
     // a mapped model file, false without direct I/O
@@ -45,6 +45,9 @@ public:
 
     // the part of it that is locked in RAM
     size_t locked() const;
+
+    // other experts that the page cache got
+    size_t cached() const;
 
     // the budget for n experts of up to this size
     static size_t size_for(size_t n, size_t size, size_t n_parts);

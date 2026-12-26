@@ -360,13 +360,14 @@ static void check_plan(const common_io_wish & wish, const common_io_pc & pc, fak
         const int64_t prompts = wish.prompt_ram_given ? wish.prompt_ram : std::min<int64_t>(wish.prompt_ram, 512*MiB);
         const int64_t cap     = wish.io.ram_max > 0 ? wish.io.ram_max : pc.ram - 4*GiB - need.ram_weights - need.ram_compute - prompts;
         const int64_t pinned  = s.expert_ram > 0 ? s.expert_ram : s.mapped ? 0 : need.experts;
-        CHECK(pinned + need.ram_context <= std::max<int64_t>(cap, 0), "RAM limit: %" PRId64 " + %" PRId64 " of %" PRId64 " MiB, %s", pinned/MiB, need.ram_context/MiB, cap/MiB, info.c_str());
+        CHECK(pinned + s.expert_cached + need.ram_context <= std::max<int64_t>(cap, 0), "RAM limit: %" PRId64 " + %" PRId64 " + %" PRId64 " of %" PRId64 " MiB, %s", pinned/MiB, s.expert_cached/MiB, need.ram_context/MiB, cap/MiB, info.c_str());
         CHECK(plan.ram_cap == std::max<int64_t>(cap, 1), "the limit is %" PRId64 " of %" PRId64 " MiB, %s", plan.ram_cap/MiB, cap/MiB, info.c_str());
     } else {
         CHECK(plan.ram_cap == 0, "no limit, %s", info.c_str());
     }
     CHECK(s.cache >= std::min(wish.cache > 0 ? wish.cache : GiB, 200*MiB) && s.n_ctx > 0 && s.n_ubatch > 0, "%s", info.c_str());
     CHECK(s.expert_ram == 0 || s.mapped, "%s", info.c_str());
+    CHECK(s.expert_cached == 0 || (pc.pinned_max > 0 && s.expert_ram > 0 && s.expert_ram <= pc.pinned_max && s.expert_ram + s.expert_cached <= need.experts), "page cache %" PRId64 " MiB, %s", s.expert_cached/MiB, info.c_str());
     CHECK(s.expert_ram == 0 || s.expert_ram >= need.expert_ram_min, "%s", info.c_str());
     CHECK(!s.prefetch_prompt || !s.mapped || s.expert_ram > 0, "%s", info.c_str());
     CHECK(pc.pinned || wish.load_mode || wish.io.expert_ram >= 0 || (s.mapped && s.expert_ram == 0), "%s", info.c_str());
@@ -798,7 +799,7 @@ static void test_random(size_t n) {
         pc.gpu_lookup     = rng() % 4 == 0;
         pc.pinned         = rng() % 8 != 0;
         pc.two_queues     = rng() % 8 != 0;
-        pc.pinned_max     = pc.pinned ? 0 : std::max<int64_t>(pc.ram/2 - 2*GiB, 1);
+        pc.pinned_max     = pc.pinned && rng() % 2 ? 0 : std::max<int64_t>(pc.ram/2 - 2*GiB, 1); // Vulkan has a limit
         pc.drive          = pc.gpus.size() == 1 && rng() % 8 != 0;
         pc.kv_drive       = rng() % 4 == 0 ? -1 : (int64_t) (rng() % 200)*GiB;
 
