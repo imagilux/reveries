@@ -10850,7 +10850,7 @@ index 6a9a0e1..87e2813 100644
  
          ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
 diff --git a/tests/test-llama-archs.cpp b/tests/test-llama-archs.cpp
-index 98713f1..124d497 100644
+index 98713f1..05a0532 100644
 --- a/tests/test-llama-archs.cpp
 +++ b/tests/test-llama-archs.cpp
 @@ -18,7 +18,9 @@
@@ -11349,7 +11349,7 @@ index 98713f1..124d497 100644
      if (n_tests == 0) {
          LOG("Summary: no tests executed\n");
      } else if (n_failed == 0) {
-@@ -2222,6 +2485,581 @@ static int test_llama4_rope_pattern(const size_t seed, const float stdev, const
+@@ -2222,6 +2485,600 @@ static int test_llama4_rope_pattern(const size_t seed, const float stdev, const
      return n_failed == 0 ? 0 : 1;
  }
  
@@ -11654,6 +11654,19 @@ index 98713f1..124d497 100644
 +    return all_ok ? 0 : 1;
 +}
 +
++// a matrix of a test model times a factor
++static void scale_weights(const llama_model * model, const char * name, const float factor) {
++    for (ggml_tensor * t : llama_quant_get_tensors(model, name)) {
++        std::vector<float> data(ggml_nelements(t));
++        GGML_ASSERT(t->type == GGML_TYPE_F32);
++        ggml_backend_tensor_get(t, data.data(), 0, ggml_nbytes(t));
++        for (float & x : data) {
++            x *= factor;
++        }
++        ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
++    }
++}
++
 +// sparse attention over a paged KV cache. The rows can be in
 +// RAM, in a file and on the GPU, with the same bits.
 +// Without paging, most tokens get the same answers. Some don't:
@@ -11683,12 +11696,18 @@ index 98713f1..124d497 100644
 +    if (arch == LLM_ARCH_NEMOCHONK) {
 +        // not the sizes that have GPU code of their own
 +        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,         uint32_t(32));
++        // after a recurrent layer, all entries are nearly the same
++        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,      std::vector<uint32_t>({ 1, 0, 1, 0 }));
 +        ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,         uint32_t(256));
 +        ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH,       uint32_t(256));
 +        ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, uint32_t(8));
 +        ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, uint32_t(128));
 +    }
 +    llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, { dev });
++    if (arch == LLM_ARCH_NEMOCHONK) {
++        // else a missing entry hardly changes the logits
++        scale_weights(model.get(), "blk.0.attn_output.weight", 16.0f);
++    }
 +    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
 +
 +    // the sizes of the passes after a long prompt, 8 tokens or
@@ -11931,7 +11950,7 @@ index 98713f1..124d497 100644
  static bool add_rpc_devices(const std::string & endpoints) {
      ggml_backend_reg_t rpc_reg = ggml_backend_reg_by_name("RPC");
      if (rpc_reg == nullptr) {
-@@ -2340,6 +3178,17 @@ int main(int argc, char ** argv) {
+@@ -2340,6 +3197,17 @@ int main(int argc, char ** argv) {
              }
          } else if (strcmp(argv[i], "--kv-shift") == 0) {
              kv_shift = true;
@@ -11949,7 +11968,7 @@ index 98713f1..124d497 100644
          } else {
              LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
              usage(argv);
-@@ -2361,7 +3210,16 @@ int main(int argc, char ** argv) {
+@@ -2361,7 +3229,16 @@ int main(int argc, char ** argv) {
          if (kv_shift) {
              return test_kv_shift(arch_filter, seed, stdev, verbosity);
          }
