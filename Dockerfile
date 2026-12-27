@@ -12,6 +12,8 @@ RUN curl -fsSL "https://github.com/ggml-org/llama.cpp/archive/refs/tags/b${LLAMA
 COPY engine/ ./
 COPY llama.cpp.patch ./
 RUN patch -p1 -F0 < llama.cpp.patch
+COPY delta-net.patch ./
+RUN patch -p1 -F0 < delta-net.patch
 RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_C_COMPILER=/opt/rocm/llvm/bin/clang -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++ \
         -DGGML_HIP=ON -DAMDGPU_TARGETS="${GPU_TARGETS}" -DGGML_OPENMP=OFF \
@@ -26,6 +28,9 @@ ARG JOBS
 RUN cmake -S . -B build -DLLAMA_BUILD_TESTS=ON \
     && cmake --build build -j"${JOBS:-$(nproc)}" --target test-io-engine test-kv-tier test-kv-paging test-draft-vocab test-draft-control \
         test-gpu-options test-moe-cache-ops test-backend-sched test-llama-archs test-backend-ops test-fitq
+COPY card/ card/
+RUN /opt/rocm/llvm/bin/clang++ -std=c++17 -O2 -Iggml/include card/gdn-check.cpp -Lbuild/bin -lggml -lggml-base \
+        -Wl,-rpath,/src/build/bin -Wl,--allow-shlib-undefined -o build/bin/gdn-check
 CMD ["sh", "tests/test-reveries.sh"]
 
 FROM ${ROCM_IMAGE}
