@@ -40,6 +40,7 @@ struct common_params_io_engine {
     common_io_switch draft_depth     = COMMON_IO_AUTO;
 
     bool        prefetch_copy = false; // prefetch_token without the post from within a graph
+    int32_t     fixed_bits = 0;  // bits of the fixed weights, 0 = as in the file, -1 = auto
     int32_t     draft_copy = -1; // most tokens, 0 = off, -1 = auto
     uint32_t    kv_pool    = 8192;
     int64_t     kv_ram     = -1; // bytes for the rows of the KV cache, 0 = all, -1 = auto
@@ -89,6 +90,9 @@ struct common_params_io_engine {
 
 // throws if the engine is unknown, else it only warns
 common_params_io_engine common_io_engine_parse(const std::string & value);
+
+// fixed-weights: the type with this many bits
+ggml_type common_io_engine_fixed_type(int32_t bits);
 
 // settings of ROCm, before it is loaded
 void common_io_engine_early(int argc, char ** argv);
@@ -197,6 +201,7 @@ struct common_io_sizes {
     int64_t  cache    = 0;        // bytes on the GPUs for the most used experts
     bool     experts_ram = false; // the experts are in RAM and not on the GPUs
     bool     draft       = true;  // with the draft model or the draft head, if there is any
+    int32_t  fixed_bits  = 0;     // of the weights that every token needs, 0 = as in the file
 
     bool kv_paging       = false;
     bool prefetch_token  = false;
@@ -261,6 +266,7 @@ struct common_io_plan {
     common_io_need need; // what it was made with
     std::string idle; // why there is nothing to move, empty otherwise
     bool reset = false; // llama.cpp has to choose the sizes and the placement
+    bool forced = false; // the sizes do not fit, but --fit off keeps them
     common_io_sizes sizes;
     int64_t ram_cap = 0; // experts + KV cache in RAM, 0 = no limit
     std::vector<std::string> warnings; // something that the user gave is not used, or not as given

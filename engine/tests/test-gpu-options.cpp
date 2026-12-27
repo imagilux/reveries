@@ -163,8 +163,9 @@ static std::vector<test> make_tests() {
 
     // quantized products
     const auto product = [&](ggml_type type, int64_t rows, int64_t tokens, int64_t k, int uses, int exact) {
-        // llama.cpp rounds the inputs from 9 tokens on, gemv not
-        const bool rounded = type != GGML_TYPE_F32 && tokens > 8 && (uses & GEMV);
+        // llama.cpp rounds the inputs from so many tokens on
+        const int64_t rounds  = type == GGML_TYPE_Q5_K ? 3 : type == GGML_TYPE_Q6_K ? 5 : 9;
+        const bool    rounded = type != GGML_TYPE_F32 && tokens >= rounds && (uses & GEMV); // gemv does not
         res.push_back({ std::string("product ") + ggml_type_name(type) + " " + str(rows) + "x" + str(k) + ", tokens " + str(tokens),
             uses, exact, [=](const graph_builder & b) {
                 return ggml_mul_mat(b.ctx, b.input(type, k, rows), b.input(GGML_TYPE_F32, k, tokens));
@@ -221,6 +222,11 @@ static std::vector<test> make_tests() {
     }
     // Q8_0, up to 16 tokens in pairs
     for (int64_t tokens : { 3, 4, 9, 15, 16, 17 }) {
+        for (ggml_type type : { GGML_TYPE_Q6_K, GGML_TYPE_Q5_K }) {
+            product(type, 128,  tokens, 3072, tokens <= 16 ? GEMV : 0, 0);
+            product(type, 3072, tokens, 2048, tokens <= 16 ? GEMV : 0, 0);
+            product(type, 3072, tokens, 1536, 0, 0); // too short
+        }
         for (int64_t rows : { 24, 128, 3072, 4099 }) {
             product(GGML_TYPE_Q8_0, rows, tokens, 3072, tokens <= 16 ? GEMV : 0, 0);
         }
@@ -324,9 +330,11 @@ static std::vector<token_op> make_token_ops() {
     types.insert(types.end(), { GGML_TYPE_MXFP4, GGML_TYPE_Q3_K, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_XS });
     for (ggml_type type : types) {
         const bool wide = std::find(wide_types.begin(), wide_types.end(), type) != wide_types.end();
+        const bool in_pairs = type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q5_K;
         for (int64_t rows : { 40, 512, 1024, 2048, 4099 }) {
-            for (int64_t k : { 8192, 4096, 1024 }) {
-                product(type, rows, k, type == GGML_TYPE_Q8_0 ? 16 : wide && k >= (type == GGML_TYPE_Q5_K ? 8192 : 4096) ? 2 : 0);
+            for (int64_t k : { 8192, 4096, 2048, 1024 }) {
+                const int64_t keeps = in_pairs ? (k >= 2048 ? 16 : 0) : wide && k >= 4096 ? 2 : 0;
+                product(type, rows, k, type == GGML_TYPE_Q8_0 ? 16 : keeps);
             }
         }
     }

@@ -24,6 +24,7 @@ Example: Mistral 5 Nano (53 GB) on an RX 9070 XT (16 GB) writes 59 tokens per se
 - **Drafts that pay off:** with a draft head, each step checks only as many guessed tokens as are worth their time (`draft-depth`), copies text that the chat repeats (`draft-copy`), and guesses with less work (`draft-vocab`, `draft-pass`).
 - **Experts and buffers locked in RAM**, so the system can't swap or move them. Each move of memory that the GPU uses would stop it for a moment (`ram-lock`).
 - **Small GPUs:** experts are copied one tensor at a time, so 8 GB cards fit.
+- **Large models on small GPUs:** the weights that every token needs can get 8, 6 or 5 bits while the model loads (`fixed-weights`). It's off by default, because the answers change a little.
 - **Kernels tuned for RDNA4:** decode, prompts and fused steps (`gemv`, `gemm`, `fuse`).
 - **Recorded launches on RDNA4:** the GPU gets the kernels of a whole graph as one buffer of commands, instead of one by one, and copies experts without going through HIP (`replay`, needs PCIe atomics).
 - **A short list of candidates:** words that top-k or min-p would drop anyway never reach the sampler, so the next pass starts earlier (`short-list`).

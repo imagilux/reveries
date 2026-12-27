@@ -199,6 +199,20 @@ static const io_option io_options[] = {
         },
     },
     {
+        "fixed-weights", "file|auto|q8|q6|q5",
+        "the weights that every token needs, on the GPU: with fewer bits than in the model file they take less memory and time, but the answers change a little. "
+        "file: as they are (default). auto: fewer bits only if they do not fit otherwise. q8: for files with 16 bits",
+        [](common_params_io_engine & io, const std::string & v) {
+            const std::string l = lower(v);
+            if (l != "file" && l != "auto" && l != "q8" && l != "q6" && l != "q5") {
+                return false;
+            }
+            io.fixed_bits = l == "file" ? 0 : l == "auto" ? -1 : l[1] - '0';
+            return true;
+        },
+        [](const common_params_io_engine & io) { return io.fixed_bits == 0 ? std::string("file") : io.fixed_bits < 0 ? std::string("auto") : "q" + std::to_string(io.fixed_bits); },
+    },
+    {
         "expert-heat", "FILE",
         "remembers the most used experts for the next start, if expert-ram does not hold all of them",
         [](common_params_io_engine & io, const std::string & v) { io.expert_heat = v; return !v.empty(); },
@@ -397,6 +411,10 @@ common_params_io_engine common_io_engine_parse(const std::string & value) {
     return res;
 }
 
+ggml_type common_io_engine_fixed_type(int32_t bits) {
+    return bits == 8 ? GGML_TYPE_Q8_0 : bits == 6 ? GGML_TYPE_Q6_K : bits == 5 ? GGML_TYPE_Q5_K : GGML_TYPE_COUNT;
+}
+
 void common_io_engine_early(int argc, char ** argv) {
     const char * env = getenv("LLAMA_ARG_IO_ENGINE");
     std::string value = env ? env : "";
@@ -512,6 +530,7 @@ struct io_planner {
     const common_io_pc      & pc;
     const common_io_model   & model;
     const common_io_measure & measure;
+    const int32_t             fixed_bits;
 
     common_io_plan plan = {};
 
@@ -529,7 +548,7 @@ struct io_planner {
     std::map<std::vector<int64_t>, std::pair<bool, common_io_need>> known = {};
 
     bool look(const common_io_sizes & s, common_io_need & n) {
-        const auto [it, is_new] = known.try_emplace({ s.n_ctx, s.n_ubatch, s.cache, s.experts_ram, s.draft, s.kv_paging, s.prefetch_token, s.prefetch_prompt, s.two_layers, s.one_tensor, s.lookup_gpu, std::llround(s.kv_share*1e6) });
+        const auto [it, is_new] = known.try_emplace({ s.n_ctx, s.n_ubatch, s.cache, s.experts_ram, s.draft, s.fixed_bits, s.kv_paging, s.prefetch_token, s.prefetch_prompt, s.two_layers, s.one_tensor, s.lookup_gpu, std::llround(s.kv_share*1e6) });
         if (is_new) {
             it->second.first = measure(s, it->second.second);
             const auto & m = it->second.second;
@@ -604,6 +623,7 @@ struct io_planner {
         plan.sizes.prefetch_prompt = false;
         plan.sizes.lookup_gpu      = false;
         plan.sizes.expert_ram      = 0;
+        plan.sizes.fixed_bits      = 0;
         if (wish.cache > 0 && !keep_cache) {
             warn("--moe-cache-mib is not used: " + why);
         }
@@ -617,6 +637,9 @@ struct io_planner {
         }
         if (wish.io.expert_ram > 0) {
             warn("expert-ram is not used: " + why);
+        }
+        if (wish.io.fixed_bits > 0) {
+            warn("fixed-weights is not used: " + why);
         }
         return plan;
     }
@@ -1092,6 +1115,7 @@ struct io_planner {
         s.n_ubatch   = wish.n_ubatch;
         s.prompt_ram = wish.prompt_ram;
         s.mapped     = wish.mapped;
+        s.fixed_bits = fixed_bits;
 
         if (pc.gpus.empty()) {
             return idle("no GPU is used");
@@ -1262,6 +1286,7 @@ struct io_planner {
             s.two_layers      = false;
             s.one_tensor      = false;
             warn("the sizes do not fit (" + gpu_free_str() + "), but --fit off keeps them");
+            plan.forced = true;
             ok = true;
         }
         if (!ok) {
@@ -1299,8 +1324,49 @@ struct io_planner {
 } // namespace
 
 common_io_plan common_io_engine_decide(const common_io_wish & wish, const common_io_pc & pc, const common_io_model & model, const common_io_measure & measure) {
-    io_planner planner = { wish, pc, model, measure };
-    return planner.run();
+    const auto run = [&](int32_t bits) {
+        io_planner planner = { wish, pc, model, measure, bits };
+        return planner.run();
+    };
+    const int32_t wanted = wish.io.fixed_bits;
+    common_io_plan plan = run(std::max(wanted, 0));
+    if (wanted > 0 || (!plan.reset && !plan.forced)) {
+        return plan;
+    }
+    // with fewer bits for the weights that every token needs?
+    const auto bytes = [&](int32_t bits) {
+        common_io_sizes s;
+        s.n_ctx       = 512;
+        s.n_ubatch    = 512;
+        s.experts_ram = true;
+        s.fixed_bits  = bits;
+        common_io_need n;
+        int64_t res = measure(s, n) ? 0 : -1;
+        for (const auto & g : n.gpus) {
+            res += g.model;
+        }
+        return res;
+    };
+    const int64_t in_file = bytes(0);
+    int64_t before = in_file;
+    for (const int32_t bits : wanted < 0 ? std::vector<int32_t> { 8, 6, 5 } : std::vector<int32_t> { 5 }) {
+        const int64_t now = bytes(bits);
+        if (now <= 0 || now >= before) {
+            continue;
+        }
+        common_io_plan other = run(bits);
+        if (!other.idle.empty() || other.forced) {
+            before = now;
+            continue;
+        }
+        const std::string less = size_str(in_file) + " of weights that every token needs do not fit in the GPU memory";
+        if (wanted < 0) {
+            other.warnings.insert(other.warnings.begin(), string_format("%s, they get %d bits (%s): the answers change a little", less.c_str(), bits, size_str(now).c_str()));
+            return other;
+        }
+        plan.warnings.push_back(less + ": --io-engine reveries,fixed-weights=auto gives them fewer bits, then it runs, but the answers change a little");
+    }
+    return plan;
 }
 
 
@@ -1345,6 +1411,7 @@ void io_apply(common_params & params, const common_io_sizes & s, const common_io
     }
     auto & io = params.io_engine;
     io.no_draft        = !s.draft;
+    io.fixed_bits      = s.fixed_bits;
     io.kv_paging       = s.kv_paging       ? COMMON_IO_ON : COMMON_IO_OFF;
     io.prefetch_token  = s.prefetch_token  ? COMMON_IO_ON : COMMON_IO_OFF;
     io.prefetch_prompt = s.prefetch_prompt ? COMMON_IO_ON : COMMON_IO_OFF;
@@ -1373,13 +1440,19 @@ struct io_meter {
         llama_model_ptr main;
         llama_model_ptr draft;
         bool loaded = false;
-    } loaded[2]; // [experts_ram]
+    };
+    std::map<std::pair<bool, int32_t>, models> loaded = {}; // by experts_ram, fixed_bits
 
     std::vector<ggml_backend_dev_t> devs;
     int n_measured = 0;
 
-    models & load(bool experts_ram) {
-        models & m = loaded[experts_ram];
+    const llama_model * model(const common_io_sizes & s) const {
+        const auto it = loaded.find({ s.experts_ram, s.fixed_bits });
+        return it == loaded.end() ? nullptr : it->second.main.get();
+    }
+
+    models & load(bool experts_ram, int32_t fixed_bits) {
+        models & m = loaded[{ experts_ram, fixed_bits }];
         if (m.loaded) {
             return m;
         }
@@ -1387,6 +1460,7 @@ struct io_meter {
 
         common_io_sizes s;
         s.experts_ram = experts_ram;
+        s.fixed_bits  = fixed_bits;
         common_params params = base;
         io_apply(params, s, wish);
 
@@ -1413,11 +1487,7 @@ struct io_meter {
     }
 
     void reset() {
-        for (models & m : loaded) {
-            m.draft.reset();
-            m.main.reset();
-            m.loaded = false;
-        }
+        loaded.clear();
         devs.clear();
     }
 
@@ -1429,7 +1499,7 @@ struct io_meter {
         io_quiet quiet;
         need = {};
         n_measured++;
-        models & m = load(s.experts_ram);
+        models & m = load(s.experts_ram, s.fixed_bits);
         if (!m.main) {
             return false;
         }
@@ -1526,7 +1596,7 @@ bool io_skip_gpus(const io_meter & meter, common_params & params) {
         devices = rest;
         return true;
     };
-    const auto & m = meter.loaded[0];
+    const auto & m = meter.loaded.at({ false, 0 });
     auto & devices_dft = params.speculative.draft.devices;
     skip(m.main.get(), params.devices);
     if (m.draft && skip(m.draft.get(), devices_dft) && devices_dft.front() == nullptr) {
@@ -1610,7 +1680,7 @@ void io_remove_gpu(const io_second & second, common_params & params) {
 io_second io_second_gpu(const io_meter & meter, const common_io_need & need, common_params & params) {
     auto & io = params.io_engine;
     io_second res;
-    const llama_model * model = meter.loaded[0].main.get();
+    const llama_model * model = meter.loaded.at({ false, 0 }).main.get();
     const int n = llama_model_n_devices(model);
     if (io.second_gpu == COMMON_IO_OFF) {
         return res;
@@ -1960,7 +2030,7 @@ static void io_plan_drafts(common_params & params, io_meter & meter, const commo
         return;
     }
     int64_t bytes = 0, bytes_ram = 0;
-    const llama_model * model = meter.loaded[first.experts_ram].main.get();
+    const llama_model * model = meter.model(first);
     const int64_t n_before = spec.need_n_rs_seq();
     if (io.draft_copy < 0 && n_before == 0 && llama_model_is_hybrid(model) && params.n_parallel > 1 && params.kv_unified && !params.ctx_shift && params.n_cache_reuse == 0) {
         io.draft_copy     = 0;
@@ -2017,7 +2087,7 @@ static bool io_plan(common_params & params, const common_io_wish & wish, io_mete
     if (!meter.measure(IO_FIRST, need)) {
         return true;
     }
-    const llama_model * model = meter.loaded[0].main.get();
+    const llama_model * model = meter.model(IO_FIRST);
 
     common_io_model facts;
     const uint32_t n_streams = params.kv_unified ? 1 : std::max(params.n_parallel, 1);
@@ -2181,6 +2251,7 @@ static bool io_plan(common_params & params, const common_io_wish & wish, io_mete
         io.lookup_gpu         = COMMON_IO_OFF;
         io.expert_ram         = 0;
         io.expert_cached      = 0;
+        io.fixed_bits         = 0;
         if (plan.reset) {
             params.n_ctx        = 0;
             params.n_ubatch     = standard.n_ubatch;
@@ -2350,11 +2421,14 @@ bool common_io_engine_retry_context(common_params & params, llama_context_params
         // GPU memory is missing: plan again
         const auto & st = *io.state;
         IO_WRN("%s", "the context could not be created, its sizes are chosen again");
-        io_meter meter = { st.params, st.wish, {}, {}, 0 };
+        common_io_wish wish = st.wish;
+        wish.io.fixed_bits = io.fixed_bits; // the model has them by now
+        io_meter meter = { st.params, wish, {}, {}, 0 };
         common_io_sizes first;
         first.n_ctx       = 512;
         first.n_ubatch    = 512;
         first.experts_ram = true;
+        first.fixed_bits  = io.fixed_bits;
         common_io_need need;
         if (meter.measure(first, need)) {
             common_io_pc pc = io_find_pc(st.params, meter, &need);
@@ -2362,11 +2436,11 @@ bool common_io_engine_retry_context(common_params & params, llama_context_params
             pc.drive    = st.pc.drive;
             pc.kv_drive = io.n_retry == 1 ? st.pc.kv_drive : -1; // it can be the file
             pc.kv_why   = io.n_retry == 1 ? st.pc.kv_why   : "the context could not be created with it";
-            const common_io_plan plan = common_io_engine_decide(st.wish, pc, st.model, [&](const common_io_sizes & s, common_io_need & n) { return meter.measure(s, n); });
+            const common_io_plan plan = common_io_engine_decide(wish, pc, st.model, [&](const common_io_sizes & s, common_io_need & n) { return meter.measure(s, n); });
             if (plan.idle.empty()) {
                 const int64_t expert_ram    = io.expert_ram;
                 const int64_t expert_cached = io.expert_cached;
-                io_apply(params, plan.sizes, st.wish);
+                io_apply(params, plan.sizes, wish);
                 io.expert_ram          = expert_ram;
                 io.expert_cached       = expert_cached;
                 io.ram_cap             = plan.ram_cap;
@@ -2462,6 +2536,12 @@ void common_io_engine_report(const common_params & params, const llama_context *
     IO_INF("%s", "reveries runs:");
     IO_INF("  %-16s %s, the most used ones in %s of GPU memory%s", "experts", size_str((int64_t) info.expert_bytes).c_str(), size_str(cache).c_str(),
         lent > 0 ? (", and in " + size_str(lent) + " of the compute buffer while writing").c_str() : "");
+    if (info.fixed_tensors > 0) {
+        IO_WRN("  %-16s q%d, %d matrices that every token needs take %s instead of %s (%.1f s): the answers change a little", "fixed-weights", io.fixed_bits, info.fixed_tensors,
+            size_str((int64_t) info.fixed_bytes).c_str(), size_str((int64_t) info.fixed_bytes_file).c_str(), info.fixed_seconds);
+    } else {
+        IO_INF("  %-16s as in the file%s", "fixed-weights", io.fixed_bits > 0 ? string_format(", q%d makes none of them smaller", io.fixed_bits).c_str() : "");
+    }
     if (io.expert_ram > 0) {
         if (info.expert_ram > 0) {
             const int64_t ram    = (int64_t) info.expert_ram;

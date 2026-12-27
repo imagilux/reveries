@@ -59,6 +59,7 @@ static void test_options() {
         CHECK(io.fuse == COMMON_IO_AUTO && common_io_engine_to_llama(io).fuse, "fuse=auto fuses");
         CHECK(io.replay == COMMON_IO_AUTO && common_io_engine_to_llama(io).replay, "replay=auto asks the GPU");
         CHECK(io.short_list == COMMON_IO_AUTO, "short-list=auto");
+        CHECK(io.fixed_bits == 0, "fixed-weights=file");
         CHECK(common_io_engine_str(io) == "reveries", "%s", common_io_engine_str(io).c_str());
     }
     {
@@ -102,6 +103,15 @@ static void test_options() {
         const auto io = common_io_engine_parse(std::string("reveries,expert-ram=") + text);
         CHECK(io.warnings.empty() && io.expert_ram == bytes, "expert-ram=%s gives %" PRId64 " %s", text, io.expert_ram, join(io.warnings).c_str());
     }
+    // the weights that every token needs
+    const std::pair<const char *, int> weights[] = { { "file", 0 }, { "auto", -1 }, { "q8", 8 }, { "Q6", 6 }, { "q5", 5 } };
+    for (const auto & [text, bits] : weights) {
+        const auto io = common_io_engine_parse(std::string("reveries,fixed-weights=") + text);
+        CHECK(io.warnings.empty() && io.fixed_bits == bits, "fixed-weights=%s gives %d %s", text, io.fixed_bits, join(io.warnings).c_str());
+        CHECK(common_io_engine_parse(common_io_engine_str(io)).fixed_bits == bits, "%s", common_io_engine_str(io).c_str());
+        CHECK((common_io_engine_fixed_type(io.fixed_bits) == GGML_TYPE_COUNT) == (bits <= 0), "type of %s", text);
+    }
+    CHECK(common_io_engine_help().find("fixed-weights=file|auto|q8|q6|q5") != std::string::npos, "help of fixed-weights");
     // a switch without a value is on
     {
         // ram-max: auto, off or a size; the plan's limit goes to llama
@@ -178,7 +188,8 @@ static void test_options() {
             "expert-heat=", "lookup=tpu", "prefetch-token=ja", "kv-pageing=on", "expert-ram", "expert-heat", "=on", "=",
             "gemv=fast", "gemv=", "gemm=fast", "gemm=", "cpu-share=half", "cpu-share=", "ram-lock=sometimes", "ram-lock=", "fuse=more", "fuse=", "replay=fast", "replay=", "short-list=2", "short-list=", "cache-routing", "cache-routing=", "cache-routing=-5%", "cache-routing=150%", "cache-routing=auto", "cache-routing=auto:", "cache-routing=auto:0%", "cache-routing=auto:-5%", "cache-routing=auto:lots", "cache-routing=auto:200%", "cache-routing=lots", "cache-routing=10x", "cache-routing=on",
             "draft-vocab=some", "draft-vocab=", "draft-pass=two", "draft-depth=3", "draft-depth=", "draft-copy=31", "draft-copy=100", "draft-copy=-2", "draft-copy=lots", "draft-copy=",
-            "ram-max=lots", "ram-max=0", "ram-max=-1G", "ram-max=", "ram-max" }) {
+            "ram-max=lots", "ram-max=0", "ram-max=-1G", "ram-max=", "ram-max",
+            "fixed-weights=q4", "fixed-weights=6", "fixed-weights=on", "fixed-weights=", "fixed-weights" }) {
         const auto io = common_io_engine_parse(std::string("reveries,") + bad);
         std::string name = bad;
         name = name.substr(0, name.find('='));
@@ -348,7 +359,8 @@ struct fake {
         for (size_t i = 0; i < n; i++) {
             auto & g = need.gpus[i];
             const double part = (double) pc.gpus[i]/sum;
-            g.model   = (int64_t) (part*(m.base + (ram ? 0 : m.experts) + (has_draft && s.draft ? m.draft : 0)));
+            const int64_t base = s.fixed_bits > 0 && s.fixed_bits < 8 ? m.base*(2*s.fixed_bits + 1)/17 : m.base; // the file has 8 bits
+            g.model   = (int64_t) (part*(base + (ram ? 0 : m.experts) + (has_draft && s.draft ? m.draft : 0)));
             g.context = (int64_t) (part*(paged ? m.kv_index : m.kv_gpu)*s.n_ctx) + 100*MiB;
             g.compute = compute;
             g.lent    = ram && s.cache > 0 && pc.two_queues && s.n_ubatch > 32 ? compute*9/10 : 0;
@@ -406,7 +418,12 @@ static void check_plan(const common_io_wish & wish, const common_io_pc & pc, fak
     const std::string info = what + ": ctx " + std::to_string(s.n_ctx) + ", ubatch " + std::to_string(s.n_ubatch) + ", cache " + std::to_string(s.cache/MiB) + " MiB, expert RAM " + std::to_string(s.expert_ram/MiB) +
         ", paging " + std::to_string(s.kv_paging) + ", KV in RAM " + std::to_string(s.kv_share) + ", prompt " + std::to_string(s.prefetch_prompt) + ", idle '" + plan.idle + "' " + join(plan.warnings);
 
-    CHECK(f.n_measured <= 60, "%d measurements, %s", f.n_measured, info.c_str());
+    // up to three more plans, with fewer bits for some weights
+    CHECK(f.n_measured <= (plan.reset || plan.forced || s.fixed_bits > 0 ? 240 : 60), "%d measurements, %s", f.n_measured, info.c_str());
+    const int32_t bits = wish.io.fixed_bits;
+    CHECK(s.fixed_bits == (!plan.idle.empty() ? 0 : bits >= 0 ? bits : s.fixed_bits), "%d bits, %s", s.fixed_bits, info.c_str());
+    CHECK(bits >= 0 || s.fixed_bits == 0 || mentions(plan.warnings, "the answers change"), "%d bits, %s", s.fixed_bits, info.c_str());
+    CHECK(bits <= 0 || s.fixed_bits > 0 || mentions(plan.warnings, "fixed-weights"), "%s", info.c_str());
     if (!plan.idle.empty()) {
         CHECK(!s.kv_paging && !s.prefetch_token && !s.prefetch_prompt && !s.lookup_gpu && s.expert_ram == 0, "%s", info.c_str());
         CHECK(wish.cache == 0 || s.cache == wish.cache || mentions(plan.warnings, "--moe-cache-mib") || plan.reset, "%s", info.c_str());
@@ -495,8 +512,57 @@ static void check_plan(const common_io_wish & wish, const common_io_pc & pc, fak
     CHECK(wish.io.kv_ram <= 0 || !s.kv_paging || need.ram_context <= wish.io.kv_ram || mentions(plan.warnings, "kv-ram="), "KV in RAM: %" PRId64 " of %" PRId64 " MiB, %s", need.ram_context/MiB, wish.io.kv_ram/MiB, info.c_str());
     // nothing given: no warning, except what makes it slower
     if (s.draft && wish.n_ctx == 0 && wish.n_ubatch == 0 && wish.cache == 0 && !wish.load_mode && !wish.prompt_ram_given && wish.io.kv_paging != COMMON_IO_ON && wish.io.prefetch_token != COMMON_IO_ON &&
-            wish.io.prefetch_prompt != COMMON_IO_ON && wish.io.lookup_gpu != COMMON_IO_ON && wish.io.expert_ram < 0 && wish.io.kv_ram < 0 && wish.io.ram_max < 0) {
+            wish.io.prefetch_prompt != COMMON_IO_ON && wish.io.lookup_gpu != COMMON_IO_ON && wish.io.expert_ram < 0 && wish.io.kv_ram < 0 && wish.io.ram_max < 0 && bits >= 0) {
         CHECK(plan.warnings.empty() || (s.one_tensor && plan.warnings.size() == 1 && mentions(plan.warnings, "a layer of experts does not fit")), "%s", info.c_str());
+    }
+}
+
+// fewer bits for the weights that every token needs, only if
+// they do not fit otherwise, or if the user wants it
+static void test_fixed_weights() {
+    fake_model flash = models[0];
+    flash.name    = "flash";
+    flash.base    = 15*GiB;
+    flash.experts = 200*GiB;
+    flash.layer   = 5700*MiB;
+    flash.tensors = 4;
+    const auto check = [&](const char * what, const fake_model & m, int64_t gpu, const char * wish, bool runs, int32_t bits, const char * warning) {
+        common_io_pc pc;
+        pc.gpus = { gpu };
+        pc.ram  = 58*GiB;
+        fake f { m, pc };
+        common_io_wish w;
+        w.prompt_ram = 8*GiB;
+        w.io = common_io_engine_parse(std::string("reveries,fixed-weights=") + wish);
+        const auto plan = decide(w, pc, f);
+        CHECK(plan.idle.empty() == runs && plan.sizes.fixed_bits == bits, "%s: %d bits, idle '%s' %s", what, plan.sizes.fixed_bits, plan.idle.c_str(), join(plan.warnings).c_str());
+        CHECK(*warning ? mentions(plan.warnings, warning) : !mentions(plan.warnings, "bits") && !mentions(plan.warnings, "fixed-weights"), "%s: %s", what, join(plan.warnings).c_str());
+    };
+    const fake_model & nano = models[0];
+    check("fits as it is",      nano,  16*GiB,  "auto", true,  0, "");
+    check("asked for",          nano,  16*GiB,  "q6",   true,  6, "");
+    check("8 bits of 8",        nano,  16*GiB,  "q8",   true,  8, "");
+    check("all on the GPU",     nano,  80*GiB,  "q6",   false, 0, "fixed-weights is not used");
+    check("too large",          flash, 16*GiB,  "file", false, 0, "fixed-weights=auto");
+    check("too large, auto",    flash, 16*GiB,  "auto", true,  6, "they get 6 bits");
+    check("smaller GPU, auto",  flash, 14*GiB,  "auto", true,  5, "they get 5 bits");
+    check("far too large",      flash,  8*GiB,  "auto", false, 0, "");
+    check("6 bits too large",   flash,  8*GiB,  "q6",   false, 0, "fixed-weights is not used");
+    // --fit off keeps the sizes: only fewer bits can help
+    for (const int64_t gpu : { 16*GiB, 8*GiB }) {
+        common_io_pc pc;
+        pc.gpus = { gpu };
+        pc.ram  = 58*GiB;
+        fake f { flash, pc };
+        common_io_wish w;
+        w.prompt_ram  = 8*GiB;
+        w.n_ctx       = 32768;
+        w.no_lowering = true;
+        const auto in_file = decide(w, pc, f);
+        CHECK(in_file.forced && in_file.sizes.fixed_bits == 0, "%s", join(in_file.warnings).c_str());
+        w.io = common_io_engine_parse("reveries,fixed-weights=auto");
+        const auto plan = decide(w, pc, f);
+        CHECK(plan.sizes.n_ctx == 32768 && plan.forced == (gpu < 16*GiB) && (plan.sizes.fixed_bits > 0) == !plan.forced, "%d bits, %s", plan.sizes.fixed_bits, join(plan.warnings).c_str());
     }
 }
 
@@ -860,6 +926,8 @@ static void test_ram_max() {
 static void test_random(size_t n) {
     std::mt19937 rng(1234);
     std::mt19937 rng_cap(99);
+    std::mt19937 rng_bits(5);
+    const int32_t weights[] = { 0, 0, 0, -1, -1, 8, 6, 5 };
     const int64_t caps[] = { 0, 2*GiB, 8*GiB, 24*GiB, 50*GiB, 300*GiB };
     auto pick = [&](const auto & values) { return values[rng() % (sizeof(values)/sizeof(values[0]))]; };
     const int64_t  gpus[]    = { 0, 2, 4, 6, 8, 11, 12, 16, 20, 24, 32, 48, 96 };
@@ -906,6 +974,7 @@ static void test_random(size_t n) {
         w.io.expert_ram      = pick(experts);
         w.io.kv_ram          = rng() % 4 != 0 ? -1 : pick(experts);
         w.io.ram_max         = rng_cap() % 3 != 0 ? -1 : caps[rng_cap() % 6];
+        w.io.fixed_bits      = weights[rng_bits() % 8];
 
         fake_model m = pick(models);
         fake f { m, pc };
@@ -980,6 +1049,7 @@ int main() {
     test_second_gpu();
     test_link();
     test_known();
+    test_fixed_weights();
     test_pseudo_moe();
     test_kv_file();
     test_ram_max();
