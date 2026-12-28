@@ -49,6 +49,11 @@ def gpu_used():
     return max([int(read(p, "0")) for p in glob.glob("/sys/class/drm/card*/device/mem_info_vram_used")] or [0]) / 2**30
 
 
+def gpu_temp():
+    # the hottest spot of all cards
+    return max([int(read(p, "0")) for p in glob.glob("/sys/class/drm/card*/device/hwmon/hwmon*/temp2_input")] or [0]) / 1000
+
+
 def pid():
     return sh("docker", "inspect", "-f", "{{.State.Pid}}", NAME)
 
@@ -140,6 +145,16 @@ class Server:
                 "stopped_ms": stopped_ms() - stopped, "text": text}
 
 
+def answer(args, server, messages):
+    if args.cool:
+        # read the text first, then let the GPU rest
+        server.chat(messages, 1)
+        end = time.time() + 300
+        while gpu_temp() > args.cool and time.time() < end:
+            time.sleep(0.5)
+    return server.chat(messages, args.n_write)
+
+
 def texts(args):
     show = lambda f: subprocess.run(["git", "-C", ROOT, "show", f"{TEXT_COMMIT}:{f}"], capture_output=True, text=True, check=True).stdout
     prose = subprocess.run(["docker", "run", "--rm", "--entrypoint", "cat", args.image] + [f"/usr/share/common-licenses/{x}" for x in LICENSES],
@@ -173,9 +188,9 @@ def run(args, options, document):
                 with post("/detokenize", {"tokens": tokens[:n]}) as r:
                     text = "Here are some files.\n\n" + json.load(r)["content"] + "\n\nLeave the files aside for a moment. "
             messages = [{"role": "user", "content": text + CODE}]
-            turns = [server.chat(messages, args.n_write)]
+            turns = [answer(args, server, messages)]
             messages += [{"role": "assistant", "content": turns[0]["text"]}, {"role": "user", "content": TEXT}]
-            turns += [server.chat(messages, args.n_write)]
+            turns += [answer(args, server, messages)]
             res["chats"][name] = turns
         res["ram_gib"] = server.free - available()
         res["file_gib"] = mapped()
@@ -285,7 +300,7 @@ def table(result):
             continue
         turns = lambda c: [t for r in runs for t in (r["chats"].get(c) or [])]
         first = lambda c, key: [r["chats"][c][0][key] for r in runs if r["chats"].get(c)]
-        long = [c for c in chats if CHATS[c]]
+        long = [c for c in chats if CHATS[c] and not result.get("cool")]
         row = [name] + [spread([t["write_tps"] for t in turns(c)], 1) for c in chats]
         row += [spread(first(c, "read_tps")) for c in long]
         speed.append(row + ([spread(first(long[-1], "first_s"), 1)] if long else []))
@@ -300,7 +315,7 @@ def table(result):
                      f"{ram:.0f} GiB" + (f" + {file:.0f} GiB file cache" if file > 1 else ""),
                      f"{100*sum(t['kept'] for t in everything)/drafted:.0f}%" if drafted else "-",
                      f"{max(t['longest_gap_s'] for t in everything):.2f} s", f"{max(t['stopped_ms'] for t in everything)/1000:.1f} s"])
-    long = [c for c in chats if CHATS[c]]
+    long = [c for c in chats if CHATS[c] and not result.get("cool")]
     head = ["Setup"] + [f"Writing, {c} chat" for c in chats] + [f"Reading, {c}" for c in long] + ([f"Seconds to the first word, {long[-1]}"] if long else [])
     lines = ["Tokens per second: median (slowest to fastest)", ""] + rows(head, speed)
     lines += ["", "Accuracy against llama.cpp (prompts / writing), and memory", ""]
@@ -321,6 +336,8 @@ def main():
     p.add_argument("--gpu", default="0")
     p.add_argument("--starts", type=int, default=5, help="fresh starts of each setup (default: 5)")
     p.add_argument("--chats", type=lambda s: s.split(","), default=list(CHATS), help="default: short,64k,200k")
+    p.add_argument("--cool", type=float, default=0, metavar="N", help="for a GPU that gets too hot: each answer starts below N degrees, "
+                   "after the text is read. The reading speeds are left out")
     p.add_argument("--n-write", type=int, default=256, help="tokens of each answer (default: 256)")
     p.add_argument("--ctx", type=int, default=210000, help="context of the tuned llama.cpp")
     p.add_argument("--tuned", default="--moe-cache-fit --ubatch-size 4096 --batch-size 4096", help="more options of the tuned llama.cpp")
@@ -332,7 +349,7 @@ def main():
     args = p.parse_args()
     args.work = os.path.abspath(args.work)
 
-    result = {"system": system(args), "chats": args.chats, "setups": {}}
+    result = {"system": system(args), "chats": args.chats, "cool": args.cool, "setups": {}}
     print(json.dumps(result["system"], indent=1), flush=True)
     path = f"{ROOT}/bench/results/{result['system']['date']}-{result['system']['commit']}.json"
     os.makedirs(os.path.dirname(path), exist_ok=True)
