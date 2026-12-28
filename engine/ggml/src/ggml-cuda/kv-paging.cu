@@ -22,7 +22,7 @@ static_assert(KV_BLOCK_SIZE == KV_BINS, "the histogram kernels need one thread p
 // bytes per row | slots << 32
 struct kv_rows {
     char          * k;
-    char          * v;
+    char          * v;   // nullptr: V is a part of K
     const int32_t * map; // nullptr: the row of a cell is at its index
     int64_t         row_size;
 };

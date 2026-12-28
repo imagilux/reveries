@@ -334,6 +334,8 @@ struct fake {
     bool can_prefetch = true; // the GPU backend has the operations
     bool has_draft    = false;
     int  n_measured   = 0;
+    double kv_heads   = 0.0;  // bytes per token, heads move older ones to RAM
+    uint32_t window   = 8192; // of these heads: smaller contexts stay whole
 
     bool measure(const common_io_sizes & s, common_io_need & need) {
         n_measured++;
@@ -354,6 +356,7 @@ struct fake {
         const bool    tensor  = s.prefetch_prompt && s.one_tensor && need.why_prefetch_prompt.empty() && m.tensors > 0;
         const int64_t layers  = !ram ? 0 : tensor ? m.layer/m.tensors : m.layer*(s.prefetch_prompt && s.two_layers && need.why_prefetch_prompt.empty() && s.cache > 0 && s.n_ubatch >= 2048 ? 2 : 1);
         const int64_t compute = layers + (int64_t) s.n_ubatch*300*1024 + (paged ? 0 : (int64_t) s.n_ubatch*s.n_ctx*2);
+        const double heads = !paged && s.kv_windows && window + s.n_ubatch < s.n_ctx ? std::min(kv_heads, 0.8*m.kv_gpu) : 0.0; // in RAM
         // the layers are split by the free memory
         double rest = 0.0;
         for (size_t i = 0; i < n; i++) {
@@ -361,7 +364,7 @@ struct fake {
             const double part = (double) pc.gpus[i]/sum;
             const int64_t base = s.fixed_bits > 0 && s.fixed_bits < 8 ? m.base*(2*s.fixed_bits + 1)/17 : m.base; // the file has 8 bits
             g.model   = (int64_t) (part*(base + (ram ? 0 : m.experts) + (has_draft && s.draft ? m.draft : 0)));
-            g.context = (int64_t) (part*(paged ? m.kv_index : m.kv_gpu)*s.n_ctx) + 100*MiB;
+            g.context = (int64_t) (part*(paged ? m.kv_index : m.kv_gpu - heads)*s.n_ctx) + 100*MiB;
             g.compute = compute;
             g.lent    = ram && s.cache > 0 && pc.two_queues && s.n_ubatch > 32 ? compute*9/10 : 0;
             rest += (double) std::max<int64_t>(pc.gpus[i] - g.model - g.context, 1);
@@ -373,6 +376,8 @@ struct fake {
         need.experts        = ram ? m.experts : 0;
         // rows in a file: one step's rows and the maps stay in RAM
         need.ram_context    = !paged ? 0 : s.kv_share <= 0.0 ? (int64_t) (m.kv_ram*s.n_ctx) : (int64_t) (m.kv_ram*s.n_ctx*std::max(s.kv_share, 0.1)) + 64*MiB;
+        need.ram_heads      = (int64_t) (heads*s.n_ctx);
+        need.ram_context   += need.ram_heads;
         need.ram_compute    = 150*MiB;
         need.expert_ram_min = m.step_min;
         return true;
@@ -381,6 +386,38 @@ struct fake {
 
 static common_io_plan decide(const common_io_wish & wish, const common_io_pc & pc, fake & f) {
     return common_io_engine_decide(wish, pc, f.m.facts, [&](const common_io_sizes & s, common_io_need & n) { return f.measure(s, n); });
+}
+
+// the older tokens of single heads fit in RAM beside the experts
+static bool heads_fit(const common_io_wish & wish, const common_io_pc & pc, const common_io_need & need) {
+    const int64_t experts = wish.io.expert_ram > 0 ? std::min(std::max(wish.io.expert_ram, need.expert_ram_min), need.experts) : need.experts;
+    const int64_t prompts = wish.prompt_ram_given ? wish.prompt_ram : std::min<int64_t>(wish.prompt_ram, 512*MiB);
+    const int64_t rest    = need.ram_weights + need.ram_compute;
+    const int64_t room    = wish.io.ram_max > 0 ? wish.io.ram_max : pc.ram == 0 || (wish.io.ram_max == 0 && wish.no_lowering) ? INT64_MAX/2 :
+        wish.io.ram_max < 0 ? pc.ram - 4*GiB - rest - prompts : pc.ram - 2*GiB - rest;
+    return need.ram_heads == 0 || experts + need.ram_context <= room;
+}
+
+// kv-heads: never less than without it
+static void check_heads(const common_io_wish & wish, const common_io_pc & pc, const fake & f, const common_io_plan & plan, const std::string & info) {
+    fake other = f;
+    other.kv_heads = 0.0;
+    const common_io_plan without = decide(wish, pc, other);
+    const auto & s = plan.sizes;
+    const auto & w = without.sizes;
+    if (plan.idle != without.idle) {
+        // it can make the model fit, whole or beside its experts
+        CHECK(s.kv_windows && (plan.whole || (plan.idle.empty() && without.reset)), "idle '%s' without the option, %s", without.idle.c_str(), info.c_str());
+        return;
+    }
+    if (!plan.idle.empty()) {
+        return;
+    }
+    const auto experts = [&](const common_io_sizes & x) { return !x.mapped ? f.m.experts : std::min(x.expert_ram + x.expert_cached, f.m.experts); };
+    CHECK((s.draft > w.draft || (s.draft == w.draft && s.n_ctx >= w.n_ctx)) && s.mapped == w.mapped && experts(s) >= experts(w),
+        "less than without kv-heads: ctx %u, experts in RAM %" PRId64 " MiB, mapped %d, %s", w.n_ctx, experts(w)/MiB, w.mapped, info.c_str());
+    CHECK(s.kv_windows || (s.n_ctx == w.n_ctx && s.n_ubatch == w.n_ubatch && s.cache == w.cache && s.prefetch_prompt == w.prefetch_prompt && s.two_layers == w.two_layers && s.one_tensor == w.one_tensor && s.prompt_ram == w.prompt_ram),
+        "not as without kv-heads: ctx %u, ubatch %u, cache %" PRId64 " MiB, %s", w.n_ctx, w.n_ubatch, w.cache/MiB, info.c_str());
 }
 
 // the plan fits, and each change has a warning
@@ -419,11 +456,28 @@ static void check_plan(const common_io_wish & wish, const common_io_pc & pc, fak
         ", paging " + std::to_string(s.kv_paging) + ", KV in RAM " + std::to_string(s.kv_share) + ", prompt " + std::to_string(s.prefetch_prompt) + ", idle '" + plan.idle + "' " + join(plan.warnings);
 
     // up to three more plans, with fewer bits for some weights
-    CHECK(f.n_measured <= (plan.reset || plan.forced || s.fixed_bits > 0 ? 240 : 60), "%d measurements, %s", f.n_measured, info.c_str());
+    CHECK(f.n_measured <= (plan.reset || plan.forced || s.fixed_bits > 0 ? 240 : f.kv_heads > 0.0 ? 120 : 60), "%d measurements, %s", f.n_measured, info.c_str());
     const int32_t bits = wish.io.fixed_bits;
     CHECK(s.fixed_bits == (!plan.idle.empty() ? 0 : bits >= 0 ? bits : s.fixed_bits), "%d bits, %s", s.fixed_bits, info.c_str());
     CHECK(bits >= 0 || s.fixed_bits == 0 || mentions(plan.warnings, "the answers change"), "%d bits, %s", s.fixed_bits, info.c_str());
     CHECK(bits <= 0 || s.fixed_bits > 0 || mentions(plan.warnings, "fixed-weights"), "%s", info.c_str());
+    if (f.kv_heads > 0.0) {
+        check_heads(wish, pc, f, plan, info);
+    }
+    CHECK(plan.whole == mentions({ plan.idle }, "the whole model fits"), "%s", info.c_str());
+    if (plan.whole) {
+        common_io_sizes all;
+        all.n_ctx      = wish.n_ctx    > 0 ? wish.n_ctx    : wish.no_lowering ? f.m.facts.n_ctx_train : std::min(f.m.facts.n_ctx_train, 32768u);
+        all.n_ubatch   = wish.n_ubatch > 0 ? wish.n_ubatch : 512;
+        all.kv_windows = s.kv_windows;
+        common_io_need need;
+        f.measure(all, need);
+        for (size_t i = 0; i < pc.gpus.size(); i++) {
+            CHECK(need.gpus[i].total() <= pc.gpus[i], "GPU %zu: %" PRId64 " of %" PRId64 " MiB, %s", i, need.gpus[i].total()/MiB, pc.gpus[i]/MiB, info.c_str());
+        }
+        CHECK(heads_fit(wish, pc, need), "%" PRId64 " MiB for the heads, %s", need.ram_heads/MiB, info.c_str());
+        CHECK(s.kv_windows || mentions(plan.warnings, "kv-heads"), "%s", info.c_str());
+    }
     if (!plan.idle.empty()) {
         CHECK(!s.kv_paging && !s.prefetch_token && !s.prefetch_prompt && !s.lookup_gpu && s.expert_ram == 0, "%s", info.c_str());
         CHECK(wish.cache == 0 || s.cache == wish.cache || mentions(plan.warnings, "--moe-cache-mib") || plan.reset, "%s", info.c_str());
@@ -441,7 +495,7 @@ static void check_plan(const common_io_wish & wish, const common_io_pc & pc, fak
         if (pc.ram > 0 && wish.io.ram_max <= 0) {
             // what cannot be given back
             const int64_t pinned = s.expert_ram > 0 ? std::min(s.expert_ram, need.experts*51/50) : s.mapped ? 0 : need.experts;
-            CHECK(pc.pinned_max == 0 || pinned == 0 || pinned + need.ram_context + need.ram_compute <= pc.pinned_max + need.experts/50, "pinned: %" PRId64 " of %" PRId64 " MiB, %s", pinned/MiB, pc.pinned_max/MiB, info.c_str());
+            CHECK(pc.pinned_max == 0 || pinned == 0 || pinned + need.ram_context - need.ram_heads + need.ram_compute <= pc.pinned_max + need.experts/50, "pinned: %" PRId64 " of %" PRId64 " MiB, %s", pinned/MiB, pc.pinned_max/MiB, info.c_str());
             CHECK(pinned + need.ram_context + need.ram_compute + (s.prompt_ram > 512*MiB ? s.prompt_ram : 0) <= pc.ram || (pinned == 0 && pc.ram < 4*GiB), "RAM: %" PRId64 " of %" PRId64 " MiB, %s",
                 (pinned + need.ram_context + need.ram_compute + s.prompt_ram)/MiB, pc.ram/MiB, info.c_str());
         }
@@ -456,6 +510,8 @@ static void check_plan(const common_io_wish & wish, const common_io_pc & pc, fak
     } else {
         CHECK(plan.ram_cap == 0, "no limit, %s", info.c_str());
     }
+    CHECK(s.kv_windows || (f.kv_heads > 0.0 && mentions(plan.warnings, "kv-heads")), "%s", info.c_str());
+    CHECK(heads_fit(wish, pc, need), "%" PRId64 " MiB for the heads, %s", need.ram_heads/MiB, info.c_str());
     CHECK(s.cache >= std::min(wish.cache > 0 ? wish.cache : GiB, 200*MiB) && s.n_ctx > 0 && s.n_ubatch > 0, "%s", info.c_str());
     CHECK(s.expert_ram == 0 || s.mapped, "%s", info.c_str());
     CHECK(s.expert_cached == 0 || (pc.pinned_max > 0 && s.expert_ram > 0 && s.expert_ram <= pc.pinned_max && s.expert_ram + s.expert_cached <= need.experts), "page cache %" PRId64 " MiB, %s", s.expert_cached/MiB, info.c_str());
@@ -512,7 +568,7 @@ static void check_plan(const common_io_wish & wish, const common_io_pc & pc, fak
     CHECK(wish.io.kv_ram <= 0 || !s.kv_paging || need.ram_context <= wish.io.kv_ram || mentions(plan.warnings, "kv-ram="), "KV in RAM: %" PRId64 " of %" PRId64 " MiB, %s", need.ram_context/MiB, wish.io.kv_ram/MiB, info.c_str());
     // nothing given: no warning, except what makes it slower
     if (s.draft && wish.n_ctx == 0 && wish.n_ubatch == 0 && wish.cache == 0 && !wish.load_mode && !wish.prompt_ram_given && wish.io.kv_paging != COMMON_IO_ON && wish.io.prefetch_token != COMMON_IO_ON &&
-            wish.io.prefetch_prompt != COMMON_IO_ON && wish.io.lookup_gpu != COMMON_IO_ON && wish.io.expert_ram < 0 && wish.io.kv_ram < 0 && wish.io.ram_max < 0 && bits >= 0) {
+            wish.io.prefetch_prompt != COMMON_IO_ON && wish.io.lookup_gpu != COMMON_IO_ON && wish.io.expert_ram < 0 && wish.io.kv_ram < 0 && wish.io.ram_max < 0 && bits >= 0 && s.kv_windows) {
         CHECK(plan.warnings.empty() || (s.one_tensor && plan.warnings.size() == 1 && mentions(plan.warnings, "a layer of experts does not fit")), "%s", info.c_str());
     }
 }
@@ -894,6 +950,81 @@ static void test_ram_max() {
             "expert RAM %" PRId64 ", KV %" PRId64 " MiB, %s", plan.sizes.expert_ram/MiB, need.ram_context/MiB, join(plan.warnings).c_str());
     }
     {
+        // heads move up to 512 MiB of older tokens to RAM, only if
+        // it has room beside 12000 MiB of experts
+        const fake_model & other = models[2];
+        const struct { int64_t ram; bool fit_off; int64_t ram_max; bool windows; int64_t experts = -1; } cases[] = {
+            { 58*GiB,    false, -1,         true  },
+            { 17*GiB,    false, -1,         true  },
+            { 16896*MiB, false, -1,         false },
+            { 16896*MiB, true,  -1,         false },
+            { 16896*MiB, false, 0,          true  },
+            { 2300*MiB,  false, 0,          false },
+            { 2300*MiB,  true,  0,          true  },
+            { 58*GiB,    false, 12400*MiB,  false },
+            { 58*GiB,    false, 12600*MiB,  true  },
+            { 58*GiB,    false, 12400*MiB,  true,  8*GiB },
+            { 58*GiB,    false, 8*GiB,      false, 8*GiB },
+        };
+        for (const auto & c : cases) {
+            common_io_pc some = pc;
+            some.ram = c.ram;
+            common_io_wish w = open;
+            w.n_ctx       = 131072;
+            w.no_lowering = c.fit_off;
+            w.io.ram_max    = c.ram_max;
+            w.io.expert_ram = c.experts;
+            fake f { other, some };
+            f.kv_heads = 4096.0;
+            const std::string what = "heads, " + std::to_string(c.ram/MiB) + " MiB of RAM, ram-max " + std::to_string(c.ram_max/MiB);
+            check_plan(w, some, f, what);
+            const auto plan = decide(w, some, f);
+            CHECK(plan.idle.empty() && plan.sizes.n_ctx == 131072 && plan.sizes.kv_windows == c.windows, "%s: %s", what.c_str(), join(plan.warnings).c_str());
+            CHECK(c.ram < 12*GiB || (c.experts > 0 ? plan.sizes.expert_ram >= c.experts - 256*MiB : !plan.sizes.mapped), "%s: only %" PRId64 " MiB of experts in RAM", what.c_str(), plan.sizes.expert_ram/MiB);
+        }
+    }
+    {
+        // the same with large sizes: which of them give way
+        fake_model m = models[2];
+        m.kv_gpu = 60.0*1024;
+        const auto check = [&](const char * what, int64_t gpu, int64_t ram, double heads, const common_io_wish & w, int64_t pinned_max, uint32_t window, const std::function<bool(const common_io_plan &)> & ok) {
+            common_io_pc some = pc;
+            some.gpus       = { gpu };
+            some.ram        = ram;
+            some.pinned_max = pinned_max;
+            fake f { m, some };
+            f.kv_heads = heads*1024;
+            f.window   = window;
+            check_plan(w, some, f, what);
+            const auto plan = decide(w, some, f);
+            CHECK(ok(plan), "%s: ctx %u, ubatch %u, windows %d, mapped %d, idle '%s' %s", what, plan.sizes.n_ctx, plan.sizes.n_ubatch, plan.sizes.kv_windows, plan.sizes.mapped, plan.idle.c_str(), join(plan.warnings).c_str());
+        };
+        common_io_wish w = open;
+        w.n_ctx = 131072;
+        const auto all_heads = [](const common_io_plan & p) { return p.idle.empty() && !p.sizes.kv_windows && p.sizes.n_ctx == 131072; };
+        check("whole model only with windows, no RAM for them", 22*GiB, 8*GiB, 48, w, 0, 8192, all_heads);
+        check("whole model only with windows", 22*GiB, 14*GiB, 48, w, 0, 8192, [](const common_io_plan & p) { return p.whole && p.sizes.kv_windows; });
+        check("whole model without windows", 26*GiB, 8*GiB, 48, w, 0, 8192, [](const common_io_plan & p) { return p.whole && !p.sizes.kv_windows; });
+        check("the driver pins 12700 MiB", 16*GiB, 58*GiB, 48, w, 12700*MiB, 8192, [](const common_io_plan & p) { return p.sizes.kv_windows && !p.sizes.mapped; });
+        w.no_lowering = true;
+        check("whole model only with windows, --fit off", 22*GiB, 8*GiB, 48, w, 0, 8192, all_heads);
+        w = open;
+        w.no_lowering = true;
+        check("whole model only with 32768 tokens, --fit off", 19*GiB, 58*GiB, 0, w, 0, 8192, [](const common_io_plan & p) { return p.idle.empty(); });
+        w = open;
+        w.n_ctx      = 131072;
+        w.io.ram_max = 0;
+        check("ram-max=off, 17 GiB", 16*GiB, 17*GiB, 48, w, 0, 8192, all_heads);
+        check("ram-max=off, 21 GiB", 16*GiB, 21*GiB, 48, w, 0, 8192, [](const common_io_plan & p) { return p.sizes.kv_windows && !p.sizes.mapped; });
+        check("no --ctx-size: smaller, with windows", 16*GiB, 20*GiB, 48, open, 0, 8192, [](const common_io_plan & p) { return p.sizes.kv_windows && p.sizes.n_ctx == 65536 && !p.sizes.mapped; });
+        check("no --ctx-size, 58 GiB", 16*GiB, 58*GiB, 48, open, 0, 8192, [](const common_io_plan & p) { return p.sizes.kv_windows && p.sizes.n_ctx == 131072; });
+        check("no --ctx-size, no RAM for windows", 16*GiB, 17*GiB, 48, open, 0, 8192, [](const common_io_plan & p) { return !p.sizes.kv_windows && p.sizes.n_ctx == 32768 && !p.sizes.mapped; });
+        // cut only with small batches: the RAM is looked at again
+        w = open;
+        w.n_ctx = 100000;
+        check("smaller batches cut more", 11*GiB, 18*GiB, 48, w, 0, 100000 - 2048, [](const common_io_plan & p) { return p.idle.empty() && !p.sizes.kv_windows; });
+    }
+    {
         // kv-ram above the limit: lowered, the rest in a file
         common_io_wish w = open;
         w.n_ctx      = 262144;
@@ -923,10 +1054,27 @@ static void test_ram_max() {
     }
 }
 
+// may heads move older tokens to RAM? The plan decides. Without
+// one, the library does, by the size given or what is free
+static void test_heads_ram() {
+    const int64_t size = 12*GiB;
+    for (const auto & [windows, ram_max, expected] : std::initializer_list<std::tuple<int32_t, int64_t, int64_t>> {
+            { 0, -1, 0 }, { 0, 0, 0 }, { 0, size, 0 }, { 1, -1, INT64_MAX }, { 1, 0, INT64_MAX }, { 1, size, INT64_MAX }, { -1, -1, -1 }, { -1, 0, -1 }, { -1, size, size } }) {
+        common_params_io_engine io;
+        io.reveries   = true;
+        io.kv_heads   = "heads.txt";
+        io.kv_windows = windows;
+        io.ram_max    = ram_max;
+        const int64_t got = common_io_engine_to_llama(io).kv_heads_ram;
+        CHECK(got == expected, "windows %d, ram-max %lld: %lld instead of %lld", windows, (long long) ram_max, (long long) got, (long long) expected);
+    }
+}
+
 static void test_random(size_t n) {
     std::mt19937 rng(1234);
     std::mt19937 rng_cap(99);
     std::mt19937 rng_bits(5);
+    std::mt19937 rng_heads(7);
     const int32_t weights[] = { 0, 0, 0, -1, -1, 8, 6, 5 };
     const int64_t caps[] = { 0, 2*GiB, 8*GiB, 24*GiB, 50*GiB, 300*GiB };
     auto pick = [&](const auto & values) { return values[rng() % (sizeof(values)/sizeof(values[0]))]; };
@@ -980,6 +1128,8 @@ static void test_random(size_t n) {
         fake f { m, pc };
         f.can_prefetch = rng() % 8 != 0;
         f.has_draft    = rng() % 2 == 0;
+        f.kv_heads     = rng_heads() % 3 != 0 ? 0.0 : 1024.0*(1 + rng_heads() % 48);
+        f.window       = 1024*(8 + rng_heads() % 120);
         w.draft        = f.has_draft;
         std::string what = std::string(m.name) + " #" + std::to_string(i) + ", GPUs";
         for (const int64_t g : pc.gpus) {
@@ -1053,6 +1203,7 @@ int main() {
     test_pseudo_moe();
     test_kv_file();
     test_ram_max();
+    test_heads_ram();
     test_settle();
     test_random(200000);
     if (n_failed > 0) {

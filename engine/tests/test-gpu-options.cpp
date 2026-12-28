@@ -1,5 +1,6 @@
-// gemv, gemm and fuse, each on and off: same numbers, and used
+// gemv, gemm, fuse, replay, on and off: same numbers, and used
 //   test-gpu-options [PART/PARTS]
+//   test-gpu-options replay
 //   test-gpu-options tokens
 // shows up to how many tokens a pass keeps the numbers of one
 //   test-gpu-options bench [quick] [PARAMS] [TYPE] [KxROWS[xN]]
@@ -96,6 +97,11 @@ static std::vector<uint8_t> make_data(const ggml_tensor * t, uint32_t seed) {
     for (float & v : f) {
         v = dist(rng);
     }
+    if (strcmp(t->name, "mask") == 0) { // some cells are not seen
+        for (int64_t i = 0; i < n; ++i) {
+            f[i] = i % 7 == 3 || i % t->ne[0] > t->ne[0] - t->ne[0]/9 ? -INFINITY : f[i];
+        }
+    }
     if (t->type == GGML_TYPE_F32) {
         memcpy(data.data(), f.data(), data.size());
     } else {
@@ -155,6 +161,64 @@ static double nmse(const std::vector<float> & ref, const std::vector<float> & x)
 static ggml_tensor * activation(const graph_builder & b, ggml_tensor * x, float scale) {
     ggml_tensor * act = ggml_scale(b.ctx, ggml_tanh(b.ctx, ggml_scale(b.ctx, x, scale)), 8.0f);
     return ggml_sqr(b.ctx, ggml_relu(b.ctx, act));
+}
+
+// attention over a KV cache, for tokens from the first one on
+struct attention {
+    ggml_type type;
+    int64_t   dim, heads, heads_kv, cells;
+    int64_t   streams = 1;
+    int64_t   bins    = 0;     // of the bias
+    bool      sinks   = false;
+    float     scale   = 0.5f;
+    int64_t   tokens  = 16;    // in all
+
+    std::string name() const {
+        return "attention " + std::string(ggml_type_name(type)) + " " + std::to_string(cells) + " cells, " + std::to_string(heads) + "/" +
+            std::to_string(heads_kv) + " heads of " + std::to_string(dim) + (streams > 1 ? ", streams" : "") + (bins ? ", bias" : "") + (sinks ? ", sinks" : "");
+    }
+
+    ggml_tensor * build(const graph_builder & b, int64_t first, int64_t n) const {
+        ggml_context * c = b.ctx;
+        const auto cache = [&]() { // the heads of a cell are neighbours
+            ggml_tensor * x = b.input(type, dim, heads_kv, cells*streams);
+            return ggml_permute(c, ggml_view_4d(c, x, dim, heads_kv, cells, streams, x->nb[1], x->nb[2], x->nb[2]*cells, 0), 0, 2, 1, 3);
+        };
+        ggml_tensor * k = cache();
+        ggml_tensor * v = cache();
+        ggml_tensor * q = b.input(GGML_TYPE_F32, dim, heads, tokens*streams);
+        ggml_tensor * m = b.input(GGML_TYPE_F16, cells, tokens, streams);
+        ggml_set_name(m, "mask");
+        q = ggml_view_4d(c, q, dim, heads, n, streams, q->nb[1], q->nb[2], q->nb[2]*tokens, first*q->nb[2]);
+        m = ggml_view_4d(c, m, cells, n, 1, streams, m->nb[1], m->nb[2], m->nb[2], first*m->nb[1]);
+        ggml_tensor * cur = ggml_flash_attn_ext(c, ggml_permute(c, q, 0, 2, 1, 3), k, v, ggml_cont(c, m), scale, 0.0f, 0.0f);
+        if (bins > 0) {
+            ggml_tensor * bias = b.input(GGML_TYPE_F32, bins, heads, tokens);
+            ggml_tensor * idx  = b.input(GGML_TYPE_I32, cells, tokens);
+            bias = ggml_view_3d(c, bias, bins, heads, n, bias->nb[1], bias->nb[2], first*bias->nb[2]);
+            idx  = ggml_view_2d(c, idx, cells, n, idx->nb[1], first*idx->nb[1]);
+            ggml_flash_attn_ext_set_bias(cur, bias, idx);
+        }
+        if (sinks) {
+            ggml_flash_attn_ext_set_sinks(cur, b.input(GGML_TYPE_F32, heads));
+        }
+        return ggml_cont_2d(c, cur, dim*heads, n*streams);
+    }
+};
+
+static std::vector<attention> make_attention() {
+    std::vector<attention> res;
+    for (ggml_type type : { GGML_TYPE_Q8_0, GGML_TYPE_Q5_0, GGML_TYPE_Q4_0 }) {
+        for (int64_t dim : { 64, 128, 256 }) {
+            res.push_back({ type, dim, 8,  8, 256 });
+            res.push_back({ type, dim, 8,  4, 4096,  1, 0,   false, 0.01f }); // all cells count
+            res.push_back({ type, dim, 12, 4, 2080,  1, dim < 256 ? 300 : 0 }); // no bias with 256
+            res.push_back({ type, dim, 16, 2, 10240, 1, 0,   true  });
+            res.push_back({ type, dim, 5,  1, 32,    2 });
+        }
+        res.push_back({ type, 128, 6, 2, 50016, 1, 1025, true });
+    }
+    return res;
 }
 
 static std::vector<test> make_tests() {
@@ -220,7 +284,7 @@ static std::vector<test> make_tests() {
         product(GGML_TYPE_BF16, 8, tokens, 1024, few | GEMM, 0);
         product(GGML_TYPE_BF16, 128, tokens, 1024, 0, 0);
     }
-    // Q8_0, up to 16 tokens in pairs
+    // up to 16 tokens in pairs
     for (int64_t tokens : { 3, 4, 9, 15, 16, 17 }) {
         for (ggml_type type : { GGML_TYPE_Q6_K, GGML_TYPE_Q5_K }) {
             product(type, 128,  tokens, 3072, tokens <= 16 ? GEMV : 0, 0);
@@ -281,6 +345,14 @@ static std::vector<test> make_tests() {
     }
 
     // the activation of the experts, alone and with a product
+    for (attention a : make_attention()) {
+        for (int64_t tokens : { 1, 2, 5, 16, 17 }) {
+            a.tokens = tokens;
+            res.push_back({ a.name() + ", tokens " + str(tokens), tokens <= 16 ? GEMV : 0, 0, [=](const graph_builder & b) {
+                return a.build(b, 0, a.tokens);
+            }, 5e-4 }); // both round the queries to 8 bits
+        }
+    }
     for (float scale : { 0.0f, 0.125f, 2.0f }) {
         const std::string at = " at " + std::to_string(scale).substr(0, 5);
         for (int64_t tokens : { 1, 2, 64 }) {
@@ -377,6 +449,11 @@ static std::vector<token_op> make_token_ops() {
                 ggml_tensor * cur = ggml_flash_attn_ext(b.ctx, ggml_permute(b.ctx, q, 0, 2, 1, 3), k, v, nullptr, 0.1f, 0.0f, 0.0f);
                 return ggml_reshape_2d(b.ctx, cur, dim*heads, n);
             } });
+        }
+    }
+    for (const attention & a : make_attention()) {
+        if (a.streams == 1) {
+            res.push_back({ a.name(), 16, [=](const graph_builder & b, int64_t first, int64_t n) { return a.build(b, first, n); } });
         }
     }
     for (int64_t n_top : { 256, 2048 }) {

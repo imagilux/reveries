@@ -45,6 +45,8 @@ struct common_params_io_engine {
     uint32_t    kv_pool    = 8192;
     int64_t     kv_ram     = -1; // bytes for the rows of the KV cache, 0 = all, -1 = auto
     std::string kv_dir;          // folder of the file with the other rows, empty = /var/tmp
+    std::string kv_heads;        // file with what each head needs of a chat, empty = off
+    float       kv_heads_score = 0.9995f;
     int64_t     expert_ram = -1; // bytes, 0 = all the experts, -1 = auto
     int64_t     ram_max    = -1; // experts + KV cache in RAM, 0 = off, -1 = auto
     float       cache_routing     = 0.0f; // 0.1 = 10%, 0 = off
@@ -57,6 +59,7 @@ struct common_params_io_engine {
     // what the plan chose
     bool planned  = false;
     bool no_draft   = false; // the draft model does not fit
+    int32_t kv_windows = -1; // heads move older tokens to RAM (kv_heads), -1 = if it is free
     bool two_layers = true; // prefetch_prompt: whole layers ahead
     double kv_share = 0.0;  // share of KV rows in RAM, the rest in a file, 0 = all
     bool one_tensor = false; // prefetch_prompt: one expert tensor at a time
@@ -211,6 +214,7 @@ struct common_io_sizes {
     bool lookup_gpu      = false;
 
     double  kv_share   = 0.0;   // share of KV rows in RAM, the rest in a file, 0 = all
+    bool    kv_windows = true;  // heads can move older tokens to RAM (kv-heads)
     bool    mapped     = false; // the model file is mapped
     bool    direct_io  = false; // no second copy of the file in the page cache
     int64_t expert_ram = 0;     // mapped: pinned bytes for the experts, 0 = none
@@ -252,6 +256,7 @@ struct common_io_need {
     int64_t experts     = 0; // the experts in RAM that a cache can serve
     int64_t ram_weights = 0; // the rest of the weights in RAM
     int64_t ram_context = 0;
+    int64_t ram_heads   = 0; // of it, for the older tokens of single heads
     int64_t ram_compute = 0;
 
     // why a part does not run, empty if it does
@@ -265,6 +270,7 @@ struct common_io_need {
 struct common_io_plan {
     common_io_need need; // what it was made with
     std::string idle; // why there is nothing to move, empty otherwise
+    bool whole = false; // idle: the GPUs hold the whole model
     bool reset = false; // llama.cpp has to choose the sizes and the placement
     bool forced = false; // the sizes do not fit, but --fit off keeps them
     common_io_sizes sizes;

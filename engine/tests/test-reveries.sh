@@ -12,6 +12,7 @@ ours="--dev-params reveries,gemv,gemm,fuse,replay"
     echo "mul-mat-id-q5-to-q8   test-backend-ops test -b ROCm0 $ours -o MUL_MAT_ID -p type_a=q[5-8]"
     echo "mul-mat-id-others     test-backend-ops test -b ROCm0 $ours -o MUL_MAT_ID -p type_a=[^q]"
     echo "mul-mat               test-backend-ops test -b ROCm0 $ours -o MUL_MAT,MUL_MAT_FUSION,MUL_MAT_ID_FUSION,SOFTCAP_RELU_SQR"
+    echo "attention             test-backend-ops test -b ROCm0 $ours -o FLASH_ATTN_EXT"
     echo "copy-ops              test-backend-ops test -b ROCm0 $ours -o CPY,DUP,CONT,CONCAT,SET,ACC,REPEAT,PAD,ROLL,SSM_CONV,TOP_K,LIGHTNING_INDEXER,GET_ROWS,SET_ROWS"
     for i in 1 2 3 4; do
         echo "gpu-options-$i  test-gpu-options $i/4"

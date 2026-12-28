@@ -145,6 +145,27 @@ static const io_option io_options[] = {
         [](const common_params_io_engine & io) { return io.kv_dir; },
     },
     {
+        "kv-heads", "off|FILE",
+        "each attention head keeps only what it needs of a chat: K and V in fewer bits, or only its last tokens on the GPU, the older ones move to RAM. long chats take less GPU memory and time, but the answers change a little (default: off). "
+        "What a head needs is measured while long prompts are read, FILE keeps it for the next start. Delete it to measure again",
+        [](common_params_io_engine & io, const std::string & v) { io.kv_heads = lower(v) == "off" ? "" : v; return !v.empty(); },
+        [](const common_params_io_engine & io) { return io.kv_heads.empty() ? std::string("off") : io.kv_heads; },
+    },
+    {
+        "kv-heads-score", "N",
+        "how close the outputs of all heads stay to those from everything, as a mean cosine (default: 0.9995). With a higher one the heads keep more",
+        [](common_params_io_engine & io, const std::string & v) {
+            char * end = nullptr;
+            const double n = std::strtod(v.c_str(), &end);
+            if (v.empty() || !std::isdigit((unsigned char) v[0]) || *end != '\0' || !(n > 0.0 && n <= 1.0)) {
+                return false;
+            }
+            io.kv_heads_score = (float) n;
+            return true;
+        },
+        [](const common_params_io_engine & io) { return string_format("%g", (double) io.kv_heads_score); },
+    },
+    {
         "prefetch-token", "auto|on|off|copy",
         "while writing, the missing experts are copied while the GPU computes the attention. for models that choose their experts before it. "
         "the GPU writes its choice to the RAM without ending its graph, copy: as before, with a copy between two graphs",
@@ -502,6 +523,10 @@ llama_io_engine_params common_io_engine_to_llama(const common_params_io_engine &
     res.kv_pool         = io.kv_pool;
     res.kv_ram          = (float) io.kv_share;
     res.kv_dir          = io.kv_dir.empty() ? nullptr : io.kv_dir.c_str();
+    res.kv_heads        = io.kv_heads.empty() ? nullptr : io.kv_heads.c_str();
+    res.kv_heads_score  = io.kv_heads_score;
+    // the plan decides. Without one: the size given, or what is free
+    res.kv_heads_ram    = io.kv_windows == 0 ? 0 : io.kv_windows > 0 ? INT64_MAX : io.ram_max > 0 ? io.ram_max : -1;
     res.expert_ram      = (size_t) std::max<int64_t>(io.expert_ram, 0);
     res.expert_cached   = (size_t) std::max<int64_t>(io.expert_cached, 0);
     res.ram_max         = (size_t) std::max<int64_t>(io.ram_cap, 0);
@@ -548,7 +573,7 @@ struct io_planner {
     std::map<std::vector<int64_t>, std::pair<bool, common_io_need>> known = {};
 
     bool look(const common_io_sizes & s, common_io_need & n) {
-        const auto [it, is_new] = known.try_emplace({ s.n_ctx, s.n_ubatch, s.cache, s.experts_ram, s.draft, s.fixed_bits, s.kv_paging, s.prefetch_token, s.prefetch_prompt, s.two_layers, s.one_tensor, s.lookup_gpu, std::llround(s.kv_share*1e6) });
+        const auto [it, is_new] = known.try_emplace({ s.n_ctx, s.n_ubatch, s.cache, s.experts_ram, s.draft, s.fixed_bits, s.kv_paging, s.kv_windows, s.prefetch_token, s.prefetch_prompt, s.two_layers, s.one_tensor, s.lookup_gpu, std::llround(s.kv_share*1e6) });
         if (is_new) {
             it->second.first = measure(s, it->second.second);
             const auto & m = it->second.second;
@@ -647,10 +672,24 @@ struct io_planner {
     // the whole model on the GPUs
     bool fits_whole() {
         common_io_sizes s;
-        s.n_ctx    = wish.n_ctx    > 0 ? wish.n_ctx    : std::min<uint32_t>(model.n_ctx_train, 32768);
+        s.kv_windows = plan.sizes.kv_windows;
+        // llama.cpp lowers it later, but not with --fit off
+        s.n_ctx    = wish.n_ctx    > 0 ? wish.n_ctx    : wish.no_lowering ? model.n_ctx_train : std::min<uint32_t>(model.n_ctx_train, 32768);
         s.n_ubatch = wish.n_ubatch > 0 ? wish.n_ubatch : 512;
-        common_io_need n;
-        return look(s, n) && room(n, false) > 0;
+        common_io_need n, all;
+        if (!look(s, n)) {
+            return false;
+        }
+        s.kv_windows = s.kv_windows && heads_fit(n);
+        if (!look(s, all) || room(all, false) <= 0) {
+            return false;
+        }
+        if (!heads_fit(n)) {
+            plan.sizes.kv_windows = false;
+            warn_heads(n);
+        }
+        plan.whole = true;
+        return true;
     }
 
     // which parts can run with this model and these GPUs
@@ -707,9 +746,8 @@ struct io_planner {
     }
 
     // the context size, if it is not given
-    uint32_t choose_ctx() {
-        common_io_sizes s = plan.sizes;
-        common_io_need  lo, hi;
+    uint32_t choose_ctx(common_io_sizes s) {
+        common_io_need lo, hi;
         s.prefetch_prompt = false;
         s.two_layers      = false;
         s.one_tensor      = false;
@@ -725,7 +763,8 @@ struct io_planner {
         }
         // both grow with the size
         const double per_gpu = (double) (gpu_total(hi) - gpu_total(lo))/(model.n_ctx_train - n_lo);
-        const double per_ram = (double) (hi.ram_context - lo.ram_context)/(model.n_ctx_train - n_lo);
+        // without the older tokens of single heads, see heads_fit
+        const double per_ram = (double) (hi.ram_context - hi.ram_heads - lo.ram_context + lo.ram_heads)/(model.n_ctx_train - n_lo);
         double gpu_max = 0.0;
         for (const int64_t f : pc.gpus) {
             gpu_max += (double) f/8;
@@ -762,6 +801,24 @@ struct io_planner {
     std::string cap_why(int64_t left, const char * what) const {
         const std::string by = wish.io.ram_max > 0 ? "ram-max=" + size_str(wish.io.ram_max) : std::string("the RAM limit");
         return by + " leaves " + size_str(std::max<int64_t>(left, 0)) + " for " + what + (wish.io.ram_max > 0 ? "" : " (a larger ram-max or ram-max=off lets them cross)");
+    }
+
+    // for the older tokens of single heads: the experts come first
+    int64_t heads_room(const common_io_need & n) const {
+        const int64_t asked   = wish.io.expert_ram;
+        const int64_t experts = asked > 0 ? std::min(std::max(asked, n.expert_ram_min), n.experts) : n.experts;
+        if (capped()) {
+            return ram_cap(n) - n.ram_context + n.ram_heads - experts;
+        }
+        return pc.ram == 0 || wish.no_lowering ? INT64_MAX/4 : pc.ram - ram_reserve/2 - ram_rest(n) + n.ram_heads - experts;
+    }
+    bool heads_fit(const common_io_need & n) const {
+        return n.ram_heads == 0 || n.ram_heads <= heads_room(n);
+    }
+    void warn_heads(const common_io_need & n) {
+        const int64_t left = std::max<int64_t>(heads_room(n), 0);
+        warn("kv-heads: all tokens of a chat stay on the GPU, because the older ones of some heads take up to " + size_str(n.ram_heads) + " of RAM: " +
+            (capped() ? cap_why(left, "them") : size_str(left) + " are left for them"));
     }
 
     // the batch size, the copies ahead and the cache
@@ -897,8 +954,10 @@ struct io_planner {
         auto fits = [&]() {
             const auto smallest = candidates(wish.no_lowering);
             const auto key      = std::make_pair(s.n_ctx, s.draft);
-            // sizes a layer missed by more than a tensor saves: skipped
-            if (smallest.empty() || (tensors && !probe && saving_known && layer_room.count(key) && layer_room[key] + saving < 0)) {
+            // sizes a layer missed by more than a tensor saves: skipped.
+            // With two GPUs the saving is not the same for all sizes
+            const int64_t saves = pc.gpus.size() > 1 ? 2*saving : saving;
+            if (smallest.empty() || (tensors && !probe && saving_known && layer_room.count(key) && layer_room[key] + saves < 0)) {
                 return false;
             }
             // the smallest one tells quickly if there is any
@@ -1001,10 +1060,12 @@ struct io_planner {
         const int64_t rest    = ram_rest(need);
         const int64_t prompts = wish.prompt_ram_given ? wish.prompt_ram : std::min(wish.prompt_ram, prompt_ram_min);
         const bool    known   = pc.ram > 0;
-        const int64_t free    = capped() ? ram_cap(need) - need.ram_context : known ? pc.ram - rest - prompts - ram_reserve : INT64_MAX/2; // for the experts
+        // for the experts, the older tokens of heads fit beside them
+        const int64_t free    = capped() ? ram_cap(need) - need.ram_context : known ? pc.ram - rest + need.ram_heads - prompts - ram_reserve : INT64_MAX/2;
         ram_cap_used = ram_cap(need);
 
-        const int64_t most  = pc.pinned_max > 0 ? pc.pinned_max - need.ram_context - need.ram_compute : INT64_MAX/2; // that can be pinned
+        // that can be pinned, the older tokens of heads never are
+        const int64_t most  = pc.pinned_max > 0 ? pc.pinned_max - need.ram_context + need.ram_heads - need.ram_compute : INT64_MAX/2;
         LOG_DBG("io-engine: plan: RAM %" PRId64 " MiB available, weights %" PRId64 ", context %" PRId64 ", compute %" PRId64 ", prompts %" PRId64 ", reserve %" PRId64 ", experts %" PRId64 ", free for them %" PRId64 "\n",
             pc.ram/MiB, need.ram_weights/MiB, need.ram_context/MiB, need.ram_compute/MiB, prompts/MiB, ram_reserve/MiB, experts/MiB, free/MiB);
 
@@ -1143,19 +1204,20 @@ struct io_planner {
         cache_min = std::clamp<int64_t>(need.experts/200, 256*MiB, GiB);
 
         // the RAM first, the sizes on the GPU depend on it
-        s.n_ctx = wish.n_ctx > 0 ? wish.n_ctx : choose_ctx();
+        s.n_ctx = wish.n_ctx > 0 ? wish.n_ctx : choose_ctx(s);
         s.cache = cache_min;
-        const uint32_t n_ctx_first = s.n_ctx;
+        uint32_t n_ctx_first = s.n_ctx;
         std::string why_ctx = gpu_free_str();
         if (!look(s, need)) {
             return idle("the memory that the model needs could not be measured", false, true);
         }
-        // the KV cache crosses the RAM limit, also with --fit off
+        // the KV cache crosses the RAM limit, also with --fit off.
+        // The older tokens of single heads give way below
         auto ram_full = [&]() {
             if (capped()) {
-                return need.ram_context > ram_cap(need);
+                return need.ram_context - need.ram_heads > ram_cap(need);
             }
-            return pc.ram > 0 && !wish.no_lowering && ram_rest(need) + ram_reserve/2 > pc.ram;
+            return pc.ram > 0 && !wish.no_lowering && ram_rest(need) - need.ram_heads + ram_reserve/2 > pc.ram;
         };
         // kv-ram: the other rows of the KV cache in a file
         const bool kv_asked = wish.io.kv_ram > 0;
@@ -1163,13 +1225,14 @@ struct io_planner {
             choose_kv_file(wish.io.kv_ram);
         }
         if (s.kv_paging && ram_full()) {
-            // the KV cache can still fit on the GPU
+            // the KV cache can still fit on the GPU, all of it
             common_io_sizes other = s;
             common_io_need  n;
-            other.kv_paging = false;
+            other.kv_paging  = false;
+            other.kv_windows = false;
             if (!kv_asked && look(other, n) && room(n, false) >= cache_min) {
-                s    = other;
-                need = n;
+                s.kv_paging = false;
+                look(s, need);
                 plan.why_kv_paging = "the KV cache does not fit in the RAM, but in the GPU memory";
                 if (wish.io.kv_paging == COMMON_IO_ON) {
                     warn("kv-paging=on is not possible: " + plan.why_kv_paging);
@@ -1194,6 +1257,23 @@ struct io_planner {
                 }
                 look(s, need);
             }
+        }
+        // single heads without room for their older tokens: a smaller
+        // context if none is given, else all tokens on the GPU
+        if (!heads_fit(need)) {
+            common_io_sizes all = s;
+            all.kv_windows = false;
+            all.n_ctx      = wish.n_ctx > 0 ? s.n_ctx : std::min(s.n_ctx, choose_ctx(all));
+            while (!heads_fit(need) && s.n_ctx/2 >= all.n_ctx) {
+                s.n_ctx /= 2;
+                look(s, need);
+            }
+            if (!heads_fit(need)) {
+                warn_heads(need);
+                s = all;
+                look(s, need);
+            }
+            n_ctx_first = std::min(n_ctx_first, s.n_ctx);
         }
         choose_ram();
 
@@ -1326,7 +1406,17 @@ struct io_planner {
 common_io_plan common_io_engine_decide(const common_io_wish & wish, const common_io_pc & pc, const common_io_model & model, const common_io_measure & measure) {
     const auto run = [&](int32_t bits) {
         io_planner planner = { wish, pc, model, measure, bits };
-        return planner.run();
+        const common_io_plan plan = planner.run();
+        // the last batch size can move more tokens of single heads
+        common_io_need need;
+        if (!plan.idle.empty() || !planner.look(plan.sizes, need) || planner.heads_fit(need)) {
+            return plan;
+        }
+        io_planner other = { wish, pc, model, measure, bits };
+        other.known = planner.known;
+        other.plan.sizes.kv_windows = false;
+        other.warn_heads(need);
+        return other.run();
     };
     const int32_t wanted = wish.io.fixed_bits;
     common_io_plan plan = run(std::max(wanted, 0));
@@ -1418,6 +1508,7 @@ void io_apply(common_params & params, const common_io_sizes & s, const common_io
     io.two_layers      = s.two_layers;
     io.one_tensor      = s.one_tensor;
     io.kv_share        = s.kv_paging ? s.kv_share : 0.0;
+    io.kv_windows      = s.kv_windows;
     io.lookup_gpu      = s.lookup_gpu      ? COMMON_IO_ON : COMMON_IO_OFF;
     io.lookup_both     = s.lookup_gpu && s.prefetch_token;
     io.expert_ram      = s.expert_ram;
@@ -1540,8 +1631,9 @@ struct io_meter {
             need.gpus[i].context -= need.gpus[i].cache; // the library counts it there
             need.gpus[i].lent     = llama_get_moe_cache_borrow_size(ctx.get(), devs[i]);
         }
-        need.ram_weights        -= (int64_t) (info.expert_bytes + llama_model_lazy_size(m.main.get()));
-        need.experts             = (int64_t) info.expert_bytes;
+        // ram-max counts all of them, also those without a cache
+        need.experts             = info.expert_bytes > 0 ? (int64_t) std::max(info.expert_bytes, info.expert_host) : 0;
+        need.ram_weights        -= need.experts + (int64_t) llama_model_lazy_size(m.main.get());
         if (!info.prefetch_prompt) {
             // some graphs need room for one more expert tensor
             for (auto & g : need.gpus) {
@@ -1549,6 +1641,7 @@ struct io_meter {
             }
         }
         need.expert_ram_min      = (int64_t) info.expert_ram_min;
+        need.ram_heads           = (int64_t) info.kv_heads_host;
         need.why_kv_paging       = info.why_kv_paging;
         need.why_prefetch_token  = info.why_prefetch_token;
         need.why_prefetch_prompt = info.why_prefetch_prompt;
@@ -2252,6 +2345,8 @@ static bool io_plan(common_params & params, const common_io_wish & wish, io_mete
         io.expert_ram         = 0;
         io.expert_cached      = 0;
         io.fixed_bits         = 0;
+        // 1: measured with the final context, -1: what is free decides
+        io.kv_windows         = !plan.sizes.kv_windows ? 0 : plan.whole && (wish.n_ctx > 0 || wish.no_lowering) ? 1 : -1;
         if (plan.reset) {
             params.n_ctx        = 0;
             params.n_ubatch     = standard.n_ubatch;
@@ -2498,8 +2593,25 @@ void common_io_engine_report(const common_params & params, const llama_context *
         return params.moe_cache_cpu_share > 0.0f ? string_format("%.2f, %s: the CPU computes the missing experts%s", (double) params.moe_cache_cpu_share,
             io.why_cpu_share.c_str(), prompts ? " while writing and in short prompts, long ones copy them" : ", and reads prompts too") : "off: " + io.why_cpu_share;
     };
+    const llama_io_engine_info info = llama_get_io_engine_info(ctx);
+    auto kv_heads = [&]() {
+        if (io.kv_heads.empty()) {
+            return;
+        }
+        if (info.kv_heads_cut + info.kv_heads_small > 0) {
+            const std::string host = info.kv_heads_host > 0 ? ", up to " + size_str((int64_t) info.kv_heads_host) + " in RAM" : "";
+            IO_WRN("  %-16s of %u KV heads, %u have fewer bits and %u only their last tokens on the GPU: %s instead of %s%s. The answers change a little", "kv-heads", info.kv_heads, info.kv_heads_small,
+                info.kv_heads_cut, size_str((int64_t) info.kv_heads_device).c_str(), size_str((int64_t) info.kv_heads_full).c_str(), host.c_str());
+        } else if (!info.why_kv_heads.empty()) {
+            IO_WRN("  %-16s off: %s", "kv-heads", info.why_kv_heads.c_str());
+        } else {
+            IO_INF("  %-16s measures what each head needs: in prompts, %u of the tokens after the first %u are enough. %s keeps it for the next start", "kv-heads",
+                info.kv_heads_left, info.kv_heads_first, io.kv_heads.c_str());
+        }
+    };
     if (!io.idle.empty()) {
         IO_INF("reveries has nothing to move: %s", io.idle.c_str());
+        kv_heads();
         IO_INF("  %-16s %s", "gemv", gemv.c_str());
         IO_INF("  %-16s %s", "gemm", gemm.c_str());
         IO_INF("  %-16s %s", "fuse", fuse);
@@ -2508,7 +2620,6 @@ void common_io_engine_report(const common_params & params, const llama_context *
         IO_INF("  %-16s %s", "cpu-share", share_str(false).c_str());
         return;
     }
-    const llama_io_engine_info info = llama_get_io_engine_info(ctx);
     int64_t kv_ram = 0;
     for (const auto & [buft, mb] : llama_get_memory_breakdown(ctx)) {
         kv_ram += ggml_backend_buft_is_host(buft) ? (int64_t) mb.context : 0;
@@ -2562,7 +2673,7 @@ void common_io_engine_report(const common_params & params, const llama_context *
         IO_WRN("  %-16s the system did not lock the experts in RAM, see the warning above", "ram-lock");
     }
     if (io.ram_cap > 0) {
-        const int64_t experts = info.expert_ram > 0 ? (int64_t) (info.expert_ram + info.expert_cached) : params.load_mode == LLAMA_LOAD_MODE_MMAP ? 0 : (int64_t) info.expert_bytes;
+        const int64_t experts = (int64_t) (info.expert_ram > 0 ? info.expert_ram + info.expert_cached : info.expert_host);
         IO_INF("  %-16s %s of %s: the experts and the KV cache in RAM%s", "ram-max", size_str(experts + kv_ram).c_str(), size_str(io.ram_cap).c_str(),
             io.ram_max > 0 ? ", given by hand" : "");
     } else {
@@ -2587,6 +2698,7 @@ void common_io_engine_report(const common_params & params, const llama_context *
     line("prefetch-prompt", info.prefetch_prompt, string_format("%s at a time, batches of %u tokens", io.one_tensor ? "one expert tensor" : io.two_layers ? "two layers" : "one layer", llama_n_ubatch(ctx)), io.why_prefetch_prompt, info.why_prefetch_prompt, io.must_prefetch_prompt);
     const std::string kv_file = info.kv_slots > 0 ? string_format(", %u of %u entries per layer, the others in a file in %s", info.kv_slots, info.kv_rows, info.kv_dir.c_str()) : "";
     line("kv-paging",       info.kv_paging, string_format("room for %u tokens, %s of it in RAM%s", llama_n_ctx(ctx), size_str(kv_ram).c_str(), kv_file.c_str()), io.why_kv_paging, info.why_kv_paging, io.must_kv_paging);
+    kv_heads();
     IO_INF("  %-16s %s%s", "lookup", info.lookup_device ? "gpu" : "cpu", io.lookup_both && io.tune && params.warmup ? ", the trial after loading also tries the other" : "");
     IO_INF("  %-16s %s", "gemv", gemv.c_str());
     IO_INF("  %-16s %s", "gemm", gemm.c_str());

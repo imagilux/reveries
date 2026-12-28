@@ -16,6 +16,7 @@ Example: Mistral 5 Nano (53 GB) on an RX 9070 XT (16 GB) writes 59 tokens per se
 - **Cache-aware routing:** experts already on the GPU are preferred, off by default because the answers change (`cache-routing=N%`). With `auto:N%` the trial chooses how much, up to your limit.
 - **KV indexed paging (like [MFlashKV](https://github.com/MiniMax-AI/MFlashKV) but generic):** the index stays on the GPU and only the KV entries that a token picks are loaded from RAM (`kv-paging`, `kv-pool`). It works for 10 of the 13 model types with such an index: tested with Mistral 5 Nano and Qwen4, and with tiny test models for DeepSeek V3.2, GLM 5, Kimi K3.1, Hy4, Mistral Large 4 and dots3.note.
 - **KV entries on the SSD** for chats longer than the RAM holds (`kv-ram`, `kv-dir`).
+- **Head-wise KV cache:** in models with full attention, each head keeps only what it needs of a chat: its keys and values in 8, 5 or 4 bits, or only its last tokens on the GPU and the older ones in RAM (`kv-heads=FILE`, `kv-heads-score`). The engine measures the need of each head while it reads a long prompt, FILE keeps the result. It's off by default, because the answers change a little.
 - **One RAM limit** for the experts and the KV cache together (`ram-max`).
 - **Hardware discovery:** sizes are picked at the start from the GPU, its link, the RAM and the model, with fallbacks and warnings.
 - **A short trial** after loading keeps the fastest choices (`tune`, `lookup`).
@@ -25,7 +26,7 @@ Example: Mistral 5 Nano (53 GB) on an RX 9070 XT (16 GB) writes 59 tokens per se
 - **Experts and buffers locked in RAM**, so the system can't swap or move them. Each move of memory that the GPU uses would stop it for a moment (`ram-lock`).
 - **Small GPUs:** experts are copied one tensor at a time, so 8 GB cards fit.
 - **Large models on small GPUs:** the weights that every token needs can get 8, 6 or 5 bits while the model loads (`fixed-weights`). It's off by default, because the answers change a little.
-- **Kernels tuned for RDNA4:** decode, prompts and fused steps (`gemv`, `gemm`, `fuse`).
+- **Kernels tuned for RDNA4:** decode, prompts, fused steps, and attention over a KV cache in 8, 5 or 4 bits (`gemv`, `gemm`, `fuse`).
 - **Recorded launches on RDNA4:** the GPU gets the kernels of a whole graph as one buffer of commands, instead of one by one, and copies experts without going through HIP (`replay`, needs PCIe atomics).
 - **A short list of candidates:** words that top-k or min-p would drop anyway never reach the sampler, so the next pass starts earlier (`short-list`).
 - **Vulkan, too:** weight streaming with copies ahead also works in a Vulkan build (`-DGGML_VULKAN=ON`). There, Mistral 5 Nano writes 38 tokens per second instead of 26 with plain llama.cpp. KV paging and the tuned kernels need ROCm.
