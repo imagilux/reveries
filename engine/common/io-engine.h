@@ -41,6 +41,7 @@ struct common_params_io_engine {
 
     bool        prefetch_copy = false; // prefetch_token without the post from within a graph
     int32_t     fixed_bits = 0;  // bits of the fixed weights, 0 = as in the file, -1 = auto
+    std::string fixed_file;      // or a file of llama-fitq with them
     int32_t     draft_copy = -1; // most tokens, 0 = off, -1 = auto
     uint32_t    kv_pool    = 8192;
     int64_t     kv_ram     = -1; // bytes for the rows of the KV cache, 0 = all, -1 = auto
@@ -250,6 +251,7 @@ struct common_io_need {
         int64_t compute = 0;
         int64_t cache   = 0;
         int64_t lent    = 0; // part of compute that holds experts while writing
+        int64_t work    = 0; // for large products, not in total()
         int64_t total() const { return model + context + compute + cache; }
     };
     std::vector<gpu> gpus;

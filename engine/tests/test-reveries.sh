@@ -18,7 +18,7 @@ ours="--dev-params reveries,gemv,gemm,fuse,replay"
         echo "gpu-options-$i  test-gpu-options $i/4"
         echo "kv-paging-$i    test-kv-paging $i/4"
     done
-    for t in io-engine kv-tier draft-vocab draft-control moe-cache-ops backend-sched; do
+    for t in io-engine kv-tier draft-vocab draft-control moe-cache-ops backend-sched fitq; do
         echo "$t test-$t"
     done
 } | xargs -P "${JOBS:-4}" -L 1 sh -c '

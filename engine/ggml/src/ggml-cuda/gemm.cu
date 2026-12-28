@@ -5,8 +5,16 @@
 #include "common-reduce.cuh"
 #include "convert.cuh"
 #include "gemm.cuh"
+#include "mma.cuh"
 
+#include <algorithm>
 #include <climits>
+#include <type_traits>
+
+// only defined in the part for the GPU
+#if defined(GGML_USE_HIP) && defined(AMD_WMMA_128B_AVAILABLE)
+#define GEMM_WMMA // matrix units with 16 bits, of RDNA4
+#endif
 
 // C[n][m] = sum_k A[m][k]*B[n][k], 8 x 8 values per thread
 template <int BM, int BN, int BK>
@@ -271,13 +279,237 @@ static void gemm_f32_launch(const float * A, const float * B, float * C, const i
     gemm_f32_tn<BM, BN, BK><<<grid, (BM/8)*(BN/8), 0, stream>>>(A, B, C, M, N, K, lda, ldb, ldc);
 }
 
+// two values, rounded to 16 bits
+template <typename T>
+static __device__ __forceinline__ uint32_t gemm_pair(const float a, const float b) {
+    if constexpr (std::is_same_v<T, half>) {
+        const half2 v = make_half2(a, b);
+        return *(const uint32_t *) &v;
+    } else {
+        const auto one = [](const float x) {
+            const uint32_t u = __float_as_uint(x);
+            return (u & 0x7FFFFFFFu) > 0x7F800000u ? (u >> 16) | 0x40u : (u + 0x7FFFu + ((u >> 16) & 1u)) >> 16;
+        };
+        return one(a) | one(b) << 16;
+    }
+}
+
+// the inputs in tiles, two per block; 0 behind the last token
+template <typename T>
+static __global__ void gemm_tiles_inputs(const float * __restrict__ x, uint4 * __restrict__ tiles, const int64_t stride, const int n_tokens, const int n_tiles) {
+    const int lane = threadIdx.x%32;
+    const int k    = 2*blockIdx.x + threadIdx.x/32;
+    const int tok  = 16*blockIdx.y + lane%16;
+    uint4 v = make_uint4(0, 0, 0, 0);
+    if (tok < n_tokens) {
+        const float4 * p = (const float4 *) (x + tok*stride + 16*k + 8*(lane/16));
+        const float4 a = p[0];
+        const float4 b = p[1];
+        v = make_uint4(gemm_pair<T>(a.x, a.y), gemm_pair<T>(a.z, a.w), gemm_pair<T>(b.x, b.y), gemm_pair<T>(b.z, b.w));
+    }
+    tiles[((size_t) blockIdx.y*n_tiles + k)*32 + lane] = v;
+}
+
+// weights of type S as T in tiles, a strip per block
+template <typename S, typename T>
+static __global__ void gemm_tiles_weights(const char * __restrict__ w, uint4 * __restrict__ tiles, const int64_t stride, const int n_rows, const int n_tiles) {
+    const int lane = threadIdx.x%32;
+    const int row  = 16*blockIdx.x + lane%16;
+    const auto two = [](const uint32_t u) {
+        if constexpr (std::is_same_v<S, T>) {
+            return u;
+        } else {
+            const S * v = (const S *) &u;
+            return gemm_pair<T>((float) v[0], (float) v[1]);
+        }
+    };
+    for (int k = threadIdx.x/32; k < n_tiles; k += blockDim.x/32) {
+        uint4 v = make_uint4(0, 0, 0, 0);
+        if (row < n_rows) {
+            v = ((const uint4 *) (w + row*stride))[2*k + lane/16];
+            v = make_uint4(two(v.x), two(v.y), two(v.z), two(v.w));
+        }
+        tiles[((size_t) blockIdx.x*n_tiles + k)*32 + lane] = v;
+    }
+}
+
+// a wave: 48 rows and 64 tokens, all in registers. As fast as
+// AMD's library, whose kernels with shared memory give wrong
+// numbers at times (ROCm/rocm-libraries, issue 18474). Two by
+// two waves per block, they find their neighbours' tiles in the
+// cache
+#define GEMM_STRIPS 3
+#define GEMM_GROUPS 4
+#define GEMM_THREADS 128
+template <typename T>
+__launch_bounds__(GEMM_THREADS, 1) // or too few registers
+static __global__ void gemm_tiles(const uint4 * __restrict__ w, const uint4 * __restrict__ x, const float * __restrict__ scale, float * __restrict__ y,
+        const int n_rows, const int n_tokens, const int n_tiles, const int64_t stride_y, const int scale_step, const float unit) {
+#if defined(GEMM_WMMA)
+    using namespace ggml_cuda_mma;
+    using T2 = std::conditional_t<std::is_same_v<T, half>, half2, nv_bfloat162>;
+    using tile_in  = tile<16,  8, T2,    DATA_LAYOUT_I_MAJOR>;
+    using tile_sum = tile<16, 16, float, DATA_LAYOUT_J_MAJOR>;
+    static_assert(sizeof(tile_in) == sizeof(uint4) && tile_sum::ne == 8, "bad tile");
+    constexpr int NW = GEMM_STRIPS;
+    constexpr int NX = GEMM_GROUPS;
+
+    const int lane     = threadIdx.x%32;
+    const int wave     = threadIdx.x/32;
+    const int n_strips = (n_rows   + 15)/16;
+    const int n_groups = (n_tokens + 15)/16;
+    const int strip    = (2*blockIdx.x + wave%2)*NW;
+    const int group    = (2*blockIdx.y + wave/2)*NX;
+    if (strip >= n_strips || group >= n_groups) {
+        return;
+    }
+    const uint4 * pw[NW];
+    const uint4 * px[NX];
+#pragma unroll
+    for (int i = 0; i < NW; ++i) {
+        pw[i] = w + (size_t) min(strip + i, n_strips - 1)*n_tiles*32 + lane;
+    }
+#pragma unroll
+    for (int j = 0; j < NX; ++j) {
+        px[j] = x + (size_t) min(group + j, n_groups - 1)*n_tiles*32 + lane;
+    }
+
+    tile_sum sum[NX][NW];
+#pragma unroll
+    for (int j = 0; j < NX; ++j) {
+#pragma unroll
+        for (int i = 0; i < NW; ++i) {
+#pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                sum[j][i].x[l] = 0.0f;
+            }
+        }
+    }
+
+    tile_in a[2][NW];
+    tile_in b[2][NX];
+    const auto load = [&](const int s, const int k) {
+#pragma unroll
+        for (int i = 0; i < NW; ++i) {
+            *(uint4 *) a[s][i].x = pw[i][k*32];
+        }
+#pragma unroll
+        for (int j = 0; j < NX; ++j) {
+            *(uint4 *) b[s][j].x = px[j][k*32];
+        }
+    };
+    const auto add = [&](const int s) {
+#pragma unroll
+        for (int j = 0; j < NX; ++j) {
+#pragma unroll
+            for (int i = 0; i < NW; ++i) {
+                mma(sum[j][i], a[s][i], b[s][j]);
+            }
+        }
+    };
+    // one tile ahead
+    load(0, 0);
+    for (int k = 0; k < n_tiles; k += 2) {
+        load(1, k + 1);
+        add(0);
+        if (k + 2 < n_tiles) {
+            load(0, k + 2);
+        }
+        add(1);
+    }
+
+#pragma unroll
+    for (int j = 0; j < NX; ++j) {
+        const int tok = 16*(group + j) + lane%16;
+        if (tok >= n_tokens) {
+            continue;
+        }
+#pragma unroll
+        for (int i = 0; i < NW; ++i) {
+            const int row = 16*(strip + i) + 8*(lane/16);
+            float res[8];
+#pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                res[l] = sum[j][i].x[l]*unit;
+                if (scale != nullptr && row + l < n_rows) {
+                    res[l] *= scale[(row + l)*scale_step];
+                }
+            }
+            float * to = y + tok*stride_y + row;
+            if (row + 7 < n_rows) {
+                *(float4 *) (to + 0) = make_float4(res[0], res[1], res[2], res[3]);
+                *(float4 *) (to + 4) = make_float4(res[4], res[5], res[6], res[7]);
+            } else {
+                for (int l = 0; l < 8 && row + l < n_rows; ++l) {
+                    to[l] = res[l];
+                }
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(w, x, scale, y, n_rows, n_tokens, n_tiles, stride_y, scale_step, unit);
+    NO_DEVICE_CODE;
+#endif // GEMM_WMMA
+}
+
+size_t ggml_cuda_tiles_size(const int64_t n_cols, const int64_t n_rows) {
+    return (n_rows + 15)/16*16*n_cols*2;
+}
+
+template <typename T>
+static void gemm_tiles_inputs_launch(const float * x, const int64_t stride_x, void * tiles, const int n_cols, const int n_tokens, cudaStream_t stream) {
+    const dim3 grid(n_cols/32, (n_tokens + 15)/16);
+    gemm_tiles_inputs<T><<<grid, 64, 0, stream>>>(x, (uint4 *) tiles, stride_x, n_tokens, n_cols/16);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <typename T>
+static void gemm_tiles_launch(const ggml_cuda_tiles & t, cudaStream_t stream) {
+    const dim3 grid((t.n_rows + 32*GEMM_STRIPS - 1)/(32*GEMM_STRIPS), (t.n_tokens + 32*GEMM_GROUPS - 1)/(32*GEMM_GROUPS));
+    gemm_tiles<T><<<grid, GEMM_THREADS, 0, stream>>>((const uint4 *) t.w, (const uint4 *) t.x, t.scale, t.y,
+        t.n_rows, t.n_tokens, t.n_cols/16, t.stride_y, t.scale_step, t.unit);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void ggml_cuda_tiles_inputs(const float * x, const int64_t stride_x, void * tiles, const int n_cols, const int n_tokens, cudaStream_t stream) {
+    gemm_tiles_inputs_launch<nv_bfloat16>(x, stride_x, tiles, n_cols, n_tokens, stream);
+}
+
+void ggml_cuda_tiles_mul(const ggml_cuda_tiles & t, cudaStream_t stream) {
+    gemm_tiles_launch<nv_bfloat16>(t, stream);
+}
+
+// weights of type S (BF16 or F16), computed as T. Large
+// matrices in parts
+template <typename S, typename T>
+static void gemm_16_bits(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x, ggml_tensor * dst) {
+    cudaStream_t  stream   = ctx.stream();
+    const int     n_cols   = (int) w->ne[0];
+    const int64_t n_rows   = w->ne[1];
+    const int     n_tokens = (int) x->ne[1];
+    const int64_t part     = std::min<int64_t>(n_rows, std::max<int64_t>(48, 64*1024*1024/(2*n_cols)/48*48));
+    ggml_cuda_pool_alloc<char> inputs (ctx.pool(), ggml_cuda_tiles_size(n_cols, n_tokens));
+    ggml_cuda_pool_alloc<char> weights(ctx.pool(), ggml_cuda_tiles_size(n_cols, part));
+    gemm_tiles_inputs_launch<T>((const float *) x->data, x->nb[1]/sizeof(float), inputs.get(), n_cols, n_tokens, stream);
+    for (int64_t row = 0; row < n_rows; row += part) {
+        const int n = (int) std::min(part, n_rows - row);
+        gemm_tiles_weights<S, T><<<(n + 15)/16, 256, 0, stream>>>((const char *) w->data + row*w->nb[1], (uint4 *) weights.get(), w->nb[1], n, n_cols/16);
+        CUDA_CHECK(cudaGetLastError());
+        const ggml_cuda_tiles t = {
+            weights.get(), inputs.get(), nullptr, 0, 1.0f, (float *) dst->data + row, (int64_t) (dst->nb[1]/sizeof(float)), n_cols, n, n_tokens,
+        };
+        gemm_tiles_launch<T>(t, stream);
+    }
+}
+
 bool ggml_cuda_gemm(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     constexpr int BK = 16;
     const int64_t M = src0->ne[1];
     const int64_t N = src1->ne[1];
     const int64_t K = src0->ne[0];
+    const bool bits_16 = src0->type == GGML_TYPE_BF16 || src0->type == GGML_TYPE_F16;
     // up to 8 tokens, mmvf is faster
-    if (!ctx.gemm || (src0->type != GGML_TYPE_F32 && src0->type != GGML_TYPE_BF16) || src1->type != GGML_TYPE_F32 ||
+    if (!ctx.gemm || (src0->type != GGML_TYPE_F32 && !bits_16) || src1->type != GGML_TYPE_F32 ||
             dst->type != GGML_TYPE_F32 || N <= 8 || K % BK != 0 || M > INT_MAX || N > INT_MAX || K > INT_MAX) {
         return false;
     }
@@ -296,7 +528,21 @@ bool ggml_cuda_gemm(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, c
     const int64_t ldb = src1->nb[1]/sizeof(float);
     const int64_t ldc = dst->nb[1]/sizeof(float);
     cudaStream_t stream = ctx.stream();
-    if (M <= 8) {
+    if (bits_16 && (M > 8 || src0->type == GGML_TYPE_F16)) {
+        // up to 16 tokens, mmf is faster. The inputs are rounded
+        // to 16 bits, some models ask for more: as in mm.cu
+        const ggml_prec prec = ggml_prec_get_acc(dst);
+        if (N <= 16 || M < 32 || K % 32 != 0 || prec == GGML_PREC_F32 || !GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc)) {
+            return false;
+        }
+        if (src0->type == GGML_TYPE_BF16) {
+            gemm_16_bits<nv_bfloat16, nv_bfloat16>(ctx, src0, src1, dst);
+        } else if (prec == GGML_PREC_BF16) {
+            gemm_16_bits<half, nv_bfloat16>(ctx, src0, src1, dst);
+        } else {
+            gemm_16_bits<half, half>(ctx, src0, src1, dst);
+        }
+    } else if (M <= 8) {
         const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
         if (src0->type == GGML_TYPE_BF16) {
             gemm_rows_switch<nv_bfloat16>((int) M, src0->data, B, C, N, K, lda, ldb, ldc, warp_size, stream);

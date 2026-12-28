@@ -26,7 +26,8 @@ Example: Mistral 5 Nano (53 GB) on an RX 9070 XT (16 GB) writes 59 tokens per se
 - **Experts and buffers locked in RAM**, so the system can't swap or move them. Each move of memory that the GPU uses would stop it for a moment (`ram-lock`).
 - **Small GPUs:** experts are copied one tensor at a time, so 8 GB cards fit.
 - **Large models on small GPUs:** the weights that every token needs can get 8, 6 or 5 bits while the model loads (`fixed-weights`). It's off by default, because the answers change a little.
-- **Kernels tuned for RDNA4:** decode, prompts, fused steps, and attention over a KV cache in 8, 5 or 4 bits (`gemv`, `gemm`, `fuse`).
+- **Half-bit steps for weights ([FITQ](https://github.com/Morrowmake/fitq)):** `llama-fitq` measures which weights a model is sensitive to and gives each matrix 0.5 to 6 bits. It writes a small second file, the model stays as it is. `fixed-weights=FILE` loads both. It's off by default, because the answers change a little.
+- **Kernels tuned for RDNA4:** decode, prompts, fused steps, and attention over a KV cache in 8, 5 or 4 bits (`gemv`, `gemm`, `fuse`). `gemm` also computes long prompts with BF16 and F16 weights. With BF16, AMD's matrix library [gives wrong numbers at times](https://github.com/ROCm/rocm-libraries/issues/18474) on these GPUs.
 - **Recorded launches on RDNA4:** the GPU gets the kernels of a whole graph as one buffer of commands, instead of one by one, and copies experts without going through HIP (`replay`, needs PCIe atomics).
 - **A short list of candidates:** words that top-k or min-p would drop anyway never reach the sampler, so the next pass starts earlier (`short-list`).
 - **Vulkan, too:** weight streaming with copies ahead also works in a Vulkan build (`-DGGML_VULKAN=ON`). There, Mistral 5 Nano writes 38 tokens per second instead of 26 with plain llama.cpp. While writing, copies ahead need a model like this one, which selects its experts before the attention. KV paging and the tuned kernels need ROCm.
@@ -99,10 +100,33 @@ Some models have a draft head in a second file. It guesses the next token, which
 MODEL_DIR=/path/to/models MODEL=model.gguf DRAFT=draft-head.gguf docker compose up -d
 ```
 
+## Make the weights smaller
+
+`llama-fitq` runs once per model and needs the GPU for up to two hours (Mistral 5 Nano on an RX 9070 XT). Give it texts like the ones that you use the model for, one per file, about 80,000 tokens in all. It pauses when the GPU gets too hot, and an interrupted run goes on when you start it again:
+
+```bash
+mkdir -p fitq   # put the texts here
+MODEL_DIR=/path/to/models docker compose run --rm -v "$PWD/fitq:/fitq" --entrypoint /app/llama-fitq reveries \
+    -m /models/model.gguf --in-file /fitq/a.txt,/fitq/b.txt -o /fitq/fixed.gguf --fitq-work /fitq/work
+```
+
+Move `fixed.gguf` to your models and start with both files:
+
+```bash
+MODEL_DIR=/path/to/models MODEL=model.gguf ENGINE=reveries,fixed-weights=/models/fixed.gguf docker compose up -d
+```
+
+Afterwards you can delete `fitq/work`. It takes several GB and belongs to root, like all files from the container.
+
+For Mistral 5 Nano, a file with 5 bits on average takes 1.7 GiB less GPU memory and writes 20% faster. The most likely next word is the same as with 16-bit weights in 97.8% of 47,387 places. With the 8 bits of the original file, it is 98.5%.
+
+The number format is [FITQ 2.0](https://github.com/Morrowmake/fitq) by Morrowmake, written again for this engine. Includes or derived from FITQ by Morrowmake (https://github.com/Morrowmake/fitq), Apache-2.0 / CC-BY-4.0, see [`LICENSE-fitq`](engine/licenses/LICENSE-fitq).
+
 ## Choose the engine
 
 - `--io-engine reveries` is our engine, and what `compose.yml` uses.
 - `--io-engine genesis` is llama.cpp as it is, and the default without the option.
+- `ENGINE=genesis` or `ENGINE=reveries,name=value,...` before `docker compose up` sets it, with options.
 
 All options are in the help:
 

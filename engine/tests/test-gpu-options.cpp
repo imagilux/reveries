@@ -145,6 +145,13 @@ static std::vector<float> run(ggml_backend_t backend, const test & t, std::map<s
     }
     std::vector<float> res(ggml_nelements(out));
     ggml_backend_tensor_get(out, res.data(), 0, ggml_nbytes(out));
+    // the third time as a recorded graph
+    std::vector<float> again(res.size());
+    for (int i = 0; i < 2; ++i) {
+        ggml_backend_graph_compute(backend, gf);
+    }
+    ggml_backend_tensor_get(out, again.data(), 0, ggml_nbytes(out));
+    check(memcmp(res.data(), again.data(), ggml_nbytes(out)) == 0, t.name, "other numbers as a recorded graph");
     return res;
 }
 
@@ -282,7 +289,27 @@ static std::vector<test> make_tests() {
         product(GGML_TYPE_F32, 128, tokens, 1000, few, 0);
         product(GGML_TYPE_BF16, 4, tokens, 1024, few | GEMM, 0);
         product(GGML_TYPE_BF16, 8, tokens, 1024, few | GEMM, 0);
-        product(GGML_TYPE_BF16, 128, tokens, 1024, 0, 0);
+        for (ggml_type type : { GGML_TYPE_BF16, GGML_TYPE_F16 }) {
+            // other sizes: a captured graph doesn't see the types
+            const int more = type == GGML_TYPE_F16 ? 4 : 0;
+            product(type, 128 + more, tokens, 1024, tokens > 16 ? GEMM : 0, 0);
+            product(type, 300 + more, tokens, 1024, tokens > 16 ? GEMM : 0, 0);
+            product(type, 128 + more, tokens, 1040, 0, 0); // half a tile
+            product(type, 24  + more, tokens, 1024, 0, 0);
+        }
+        // too large for F16, so some models ask for more
+        for (ggml_prec prec : { GGML_PREC_BF16, GGML_PREC_F32 }) {
+            if (tokens > 16) {
+                const bool bf16 = prec == GGML_PREC_BF16;
+                const int64_t rows = bf16 ? 136 : 140;
+                res.push_back({ "product f16 " + str(rows) + "x1024 for " + str(tokens) + " tokens, large inputs", bf16 ? GEMM : 0, 0, [=](const graph_builder & b) {
+                    ggml_tensor * x = ggml_scale(b.ctx, b.input(GGML_TYPE_F32, 1024, tokens), 1e6f);
+                    ggml_tensor * y = ggml_mul_mat(b.ctx, b.input(GGML_TYPE_F16, 1024, rows), x);
+                    ggml_prec_set_acc(y, prec);
+                    return y;
+                } });
+            }
+        }
     }
     // up to 16 tokens in pairs
     for (int64_t tokens : { 3, 4, 9, 15, 16, 17 }) {
@@ -575,8 +602,9 @@ struct replay_graph {
 
     // kind 0: small kernels, 1: also local memory, 2: also a copy,
     // 3: also some of a library, and some with a stack
+    // 4: 16-bit and FITQ weights, first copied into tiles
     replay_graph(ggml_backend_t backend, int kind, int n_layer) {
-        const int64_t n = 256, n_token = kind == 3 ? 40 : 7;
+        const int64_t n = 256, n_token = kind >= 3 ? 40 : 7;
         ggml_init_params ip = { (size_t) (24*n_layer + 64)*ggml_tensor_overhead() + ggml_graph_overhead_custom(24*n_layer + 64, false), nullptr, true };
         ctx.reset(ggml_init(ip));
         ggml_context * c = ctx.get();
@@ -587,6 +615,9 @@ struct replay_graph {
         ggml_tensor * v = ggml_new_tensor_1d(c, GGML_TYPE_F32, n);
         ggml_tensor * down = ggml_new_tensor_2d(c, GGML_TYPE_F32, n, 20);
         ggml_tensor * up   = ggml_new_tensor_2d(c, GGML_TYPE_F32, 20, n);
+        ggml_tensor * bf16 = ggml_new_tensor_2d(c, GGML_TYPE_BF16, n, n);
+        ggml_tensor * f16  = ggml_new_tensor_2d(c, GGML_TYPE_F16,  n, n);
+        ggml_tensor * fitq = ggml_new_tensor_2d(c, GGML_TYPE_FQ5,  n, n);
         ggml_tensor * cur = x;
         for (int i = 0; i < n_layer; ++i) {
             ggml_tensor * y = ggml_mul(c, ggml_rms_norm(c, cur, 1e-6f), v);
@@ -607,15 +638,24 @@ struct replay_graph {
                 ggml_tensor * k = ggml_cast(c, ggml_cont(c, q), GGML_TYPE_F16);
                 y = ggml_add(c, y, ggml_reshape_2d(c, ggml_flash_attn_ext(c, q, k, k, nullptr, 0.125f, 0.0f, 0.0f), n, n_token));
             }
+            if (kind == 4) {
+                y = ggml_mul_mat(c, bf16, ggml_rms_norm(c, ggml_mul_mat(c, f16, y), 1e-6f));
+                y = ggml_mul_mat_ext(c, fitq, ggml_rms_norm(c, y, 1e-6f), v, nullptr);
+            }
             cur = ggml_add(c, cur, y);
         }
         out = cur;
         ggml_build_forward_expand(gf, out);
         buf.reset(ggml_backend_alloc_ctx_tensors(c, backend));
-        for (ggml_tensor * t : { w, v, down, up }) {
+        for (ggml_tensor * t : { w, v, down, up, bf16, f16 }) {
             const std::vector<uint8_t> data = make_data(t, 5);
             ggml_backend_tensor_set(t, data.data(), 0, data.size());
         }
+        // any bits are a matrix
+        std::mt19937 rng(5);
+        std::vector<uint32_t> bits(ggml_nbytes(fitq)/sizeof(uint32_t));
+        std::generate(bits.begin(), bits.end(), std::ref(rng));
+        ggml_backend_tensor_set(fitq, bits.data(), 0, ggml_nbytes(fitq));
     }
 
     std::vector<float> run(ggml_backend_t backend, uint32_t seed) {
@@ -635,9 +675,9 @@ static void test_replay(ggml_backend_dev_t dev, count_t count, bool has_replay) 
     int64_t n_replay = 0;
     // several graphs in turns, some of them longer than a chunk
     for (const std::vector<std::array<int, 2>> & kinds : std::vector<std::vector<std::array<int, 2>>> {
-            { { 0, 1 } }, { { 3, 8 } }, { { 0, 12 }, { 1, 9 }, { 2, 15 } }, { { 0, 200 }, { 1, 130 }, { 2, 60 }, { 3, 40 } } }) {
-        ggml_backend_ptr hip(ggml_backend_dev_init(dev, "reveries"));
-        ggml_backend_ptr own(ggml_backend_dev_init(dev, "reveries,replay"));
+            { { 0, 1 } }, { { 3, 8 } }, { { 4, 6 } }, { { 0, 12 }, { 1, 9 }, { 2, 15 } }, { { 0, 200 }, { 1, 130 }, { 2, 60 }, { 3, 40 }, { 4, 30 } } }) {
+        ggml_backend_ptr hip(ggml_backend_dev_init(dev, "reveries,gemm"));
+        ggml_backend_ptr own(ggml_backend_dev_init(dev, "reveries,gemm,replay"));
         std::vector<replay_graph> a, b;
         for (const auto & [kind, n_layer] : kinds) {
             a.emplace_back(hip.get(), kind, n_layer);

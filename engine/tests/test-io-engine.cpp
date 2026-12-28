@@ -336,6 +336,7 @@ struct fake {
     int  n_measured   = 0;
     double kv_heads   = 0.0;  // bytes per token, heads move older ones to RAM
     uint32_t window   = 8192; // of these heads: smaller contexts stay whole
+    int64_t  work     = 0;    // of 4096 tokens, for large products
 
     bool measure(const common_io_sizes & s, common_io_need & need) {
         n_measured++;
@@ -367,6 +368,7 @@ struct fake {
             g.context = (int64_t) (part*(paged ? m.kv_index : m.kv_gpu - heads)*s.n_ctx) + 100*MiB;
             g.compute = compute;
             g.lent    = ram && s.cache > 0 && pc.two_queues && s.n_ubatch > 32 ? compute*9/10 : 0;
+            g.work    = work*s.n_ubatch/4096;
             rest += (double) std::max<int64_t>(pc.gpus[i] - g.model - g.context, 1);
         }
         for (size_t i = 0; i < n; i++) {
@@ -490,7 +492,7 @@ static void check_plan(const common_io_wish & wish, const common_io_pc & pc, fak
     CHECK(need.why_kv_paging.empty() && need.why_prefetch_token.empty() && need.why_prefetch_prompt.empty() && need.why_lookup_gpu.empty(), "%s", info.c_str());
     if (!wish.no_lowering) {
         for (size_t i = 0; i < pc.gpus.size(); i++) {
-            CHECK(need.gpus[i].total() <= pc.gpus[i] - 600*MiB, "GPU %zu: %" PRId64 " of %" PRId64 " MiB, %s", i, need.gpus[i].total()/MiB, pc.gpus[i]/MiB, info.c_str());
+            CHECK(need.gpus[i].total() + need.gpus[i].work <= pc.gpus[i] - 600*MiB, "GPU %zu: %" PRId64 " of %" PRId64 " MiB, %s", i, need.gpus[i].total()/MiB, pc.gpus[i]/MiB, info.c_str());
         }
         if (pc.ram > 0 && wish.io.ram_max <= 0) {
             // what cannot be given back
@@ -1075,6 +1077,7 @@ static void test_random(size_t n) {
     std::mt19937 rng_cap(99);
     std::mt19937 rng_bits(5);
     std::mt19937 rng_heads(7);
+    std::mt19937 rng_work(3);
     const int32_t weights[] = { 0, 0, 0, -1, -1, 8, 6, 5 };
     const int64_t caps[] = { 0, 2*GiB, 8*GiB, 24*GiB, 50*GiB, 300*GiB };
     auto pick = [&](const auto & values) { return values[rng() % (sizeof(values)/sizeof(values[0]))]; };
@@ -1091,7 +1094,7 @@ static void test_random(size_t n) {
         for (int g = 0; g < n_gpu; g++) {
             if (const int64_t size = pick(gpus); size > 0) {
                 pc.gpus.push_back(size*GiB - rng() % GiB);
-                pc.margins.push_back(GiB);
+                pc.margins.push_back(rng_work() % 4 == 0 ? 640*MiB : GiB); // --fit-target
             }
         }
         pc.ram            = pick(rams)*GiB;
@@ -1130,6 +1133,7 @@ static void test_random(size_t n) {
         f.has_draft    = rng() % 2 == 0;
         f.kv_heads     = rng_heads() % 3 != 0 ? 0.0 : 1024.0*(1 + rng_heads() % 48);
         f.window       = 1024*(8 + rng_heads() % 120);
+        f.work         = rng_work() % 2 == 0 ? 0 : (int64_t) (rng_work() % 900)*MiB;
         w.draft        = f.has_draft;
         std::string what = std::string(m.name) + " #" + std::to_string(i) + ", GPUs";
         for (const int64_t g : pc.gpus) {

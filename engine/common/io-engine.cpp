@@ -4,12 +4,14 @@
 #include "common.h"
 #include "fit.h"
 #include "log.h"
+#include "ggml-cpp.h"
 #include "llama-cpp.h"
 #include "speculative.h"
 
 #include "../src/llama-ext.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cinttypes>
 #include <cmath>
@@ -220,18 +222,26 @@ static const io_option io_options[] = {
         },
     },
     {
-        "fixed-weights", "file|auto|q8|q6|q5",
+        "fixed-weights", "file|auto|q8|q6|q5|FILE.gguf",
         "the weights that every token needs, on the GPU: with fewer bits than in the model file they take less memory and time, but the answers change a little. "
-        "file: as they are (default). auto: fewer bits only if they do not fit otherwise. q8: for files with 16 bits",
+        "file: as they are (default). auto: fewer bits only if they do not fit otherwise. q8: for files with 16 bits. FILE.gguf: from a file that llama-fitq made for this model",
         [](common_params_io_engine & io, const std::string & v) {
             const std::string l = lower(v);
+            if (l.size() > 5 && l.compare(l.size() - 5, 5, ".gguf") == 0) {
+                io.fixed_file = v;
+                io.fixed_bits = 0;
+                return true;
+            }
+            io.fixed_file.clear();
             if (l != "file" && l != "auto" && l != "q8" && l != "q6" && l != "q5") {
                 return false;
             }
             io.fixed_bits = l == "file" ? 0 : l == "auto" ? -1 : l[1] - '0';
             return true;
         },
-        [](const common_params_io_engine & io) { return io.fixed_bits == 0 ? std::string("file") : io.fixed_bits < 0 ? std::string("auto") : "q" + std::to_string(io.fixed_bits); },
+        [](const common_params_io_engine & io) {
+            return !io.fixed_file.empty() ? io.fixed_file : io.fixed_bits == 0 ? std::string("file") : io.fixed_bits < 0 ? std::string("auto") : "q" + std::to_string(io.fixed_bits);
+        },
     },
     {
         "expert-heat", "FILE",
@@ -303,7 +313,7 @@ static const io_option io_options[] = {
     },
     {
         "gemm", "auto|on|off",
-        "prompt kernels tuned for the GPU (RDNA4), for products of F32 weights such as the routers of the experts and of weights with at most 8 rows, in batches of 9 tokens or more, and matrix cores for the scores that pick KV cells; they need no BLAS library, which loads its kernels on first use. The last bits of the numbers change. auto: on where the GPU has them",
+        "prompt kernels tuned for the GPU (RDNA4), for products of F32 weights such as the routers of the experts and of weights with at most 8 rows, in batches of 9 tokens or more, for F16 and BF16 weights from 17 tokens on, and matrix cores for the scores that pick KV cells. They replace AMD's BLAS library, which loads its kernels on first use and at times gives wrong numbers with BF16 weights on this GPU. The last bits of the numbers change. auto: on where the GPU has them",
         [](common_params_io_engine & io, const std::string & v) { return parse_switch(io.gemm, v); },
         [](const common_params_io_engine & io) { return std::string(switch_str(io.gemm)); },
     },
@@ -591,13 +601,12 @@ struct io_planner {
         plan.warnings.push_back(text);
     }
 
-    int64_t margin(size_t i) const {
-        return pc.margins.empty() ? GiB : pc.margins[std::min(i, pc.margins.size() - 1)];
-    }
-
-    // what given sizes leave for buffers of the GPU libraries
-    int64_t margin_given(size_t i) const {
-        return std::max<int64_t>(margin(i) - 384*MiB, 640*MiB);
+    // what stays free: up to 640 MiB for buffers of the GPU
+    // libraries, and memory for large products
+    int64_t margin(const common_io_need & n, size_t i, bool given) const {
+        const int64_t usual = pc.margins.empty() ? GiB : pc.margins[std::min(i, pc.margins.size() - 1)];
+        const int64_t least = 640*MiB + n.gpus[i].work;
+        return given ? std::max(usual - 384*MiB, least) : n.gpus[i].work > 0 ? std::max(usual, least) : usual;
     }
 
     // the largest cache with these needs
@@ -609,7 +618,7 @@ struct io_planner {
             sum += weight(i);
         }
         for (size_t i = 0; i < pc.gpus.size(); i++) {
-            const int64_t r = pc.gpus[i] - (n.gpus[i].total() - n.gpus[i].cache) - (given ? margin_given(i) : margin(i));
+            const int64_t r = pc.gpus[i] - (n.gpus[i].total() - n.gpus[i].cache) - margin(n, i, given);
             if (r <= 0) {
                 return r;
             }
@@ -1630,6 +1639,8 @@ struct io_meter {
             need.gpus[i].cache    = llama_get_moe_cache_size(ctx.get(), devs[i]);
             need.gpus[i].context -= need.gpus[i].cache; // the library counts it there
             need.gpus[i].lent     = llama_get_moe_cache_borrow_size(ctx.get(), devs[i]);
+            // the pool takes 5% more, kernels of the BLAS library 110 MiB
+            need.gpus[i].work     = info.fixed_work > 0 ? (int64_t) info.fixed_work*21/20 + 112*MiB : 0;
         }
         // ram-max counts all of them, also those without a cache
         need.experts             = info.expert_bytes > 0 ? (int64_t) std::max(info.expert_bytes, info.expert_host) : 0;
@@ -1661,6 +1672,11 @@ struct io_meter {
                 // it uses the compute buffers of the main context
                 const bool shared = params.speculative.draft.ctx_paired && llama_get_compute_shareable(ctx.get()) && llama_get_compute_shareable(ctx_dft.get());
                 add(ctx_dft.get(), m.draft != nullptr, shared);
+                // a draft model from a FITQ file, a head needs none
+                const int64_t work = m.draft ? (int64_t) llama_get_io_engine_info(ctx_dft.get()).fixed_work*21/20 : 0;
+                for (auto & g : need.gpus) {
+                    g.work += work > 0 && g.work == 0 ? work + 112*MiB : work;
+                }
             }
         }
         return true;
@@ -2205,7 +2221,8 @@ static bool io_plan(common_params & params, const common_io_wish & wish, io_mete
     common_io_pc pc = io_find_pc(params, meter, nullptr);
     pc.drive = pc.gpus.size() == 1;
     for (const auto & path : params.model.get_paths()) {
-        pc.drive = pc.drive && io_drive_ok(path);
+        // there are no experts in a FITQ file
+        pc.drive = pc.drive && (path == io.fixed_file || io_drive_ok(path));
     }
     pc.kv_drive = pc.gpus.size() == 1 ? io_kv_drive(io.kv_dir.empty() ? "/var/tmp" : io.kv_dir, pc.kv_why) : -1;
     if (pc.gpus.size() != 1) {
@@ -2411,6 +2428,134 @@ void common_io_engine_settle(const common_params & params, const std::vector<lla
     }
 }
 
+// a GPU that cannot multiply with FITQ weights, or nullptr. The
+// CPU would have to do it, and that is slow
+static ggml_backend_dev_t io_no_fitq(const std::vector<ggml_backend_dev_t> & devs) {
+    ggml_init_params ip = { 8*ggml_tensor_overhead(), nullptr, true };
+    ggml_context_ptr ctx(ggml_init(ip));
+    ggml_tensor * w  = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_FQ4, 512, 512);
+    ggml_tensor * x  = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 512, 1);
+    ggml_tensor * op = ggml_mul_mat_ext(ctx.get(), w, x, ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 512), nullptr);
+    for (ggml_backend_dev_t dev : devs) {
+        const auto type = dev ? ggml_backend_dev_type(dev) : GGML_BACKEND_DEVICE_TYPE_CPU;
+        if ((type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) && !ggml_backend_dev_supports_op(dev, op)) {
+            return dev;
+        }
+    }
+    return nullptr;
+}
+
+// what is wrong with a file of llama-fitq for this model
+static std::string io_check_fitq(const std::string & path_model, const std::string & path) {
+    struct content {
+        ggml_context_ptr ctx;
+        gguf_context_ptr gguf;
+        bool open(const std::string & name) {
+            ggml_context * c = nullptr;
+            gguf.reset(gguf_init_from_file(name.c_str(), { /*.no_alloc =*/ true, /*.ctx =*/ &c }));
+            ctx.reset(c);
+            return gguf != nullptr;
+        }
+    };
+    content file;
+    std::error_code ec;
+    const uintmax_t size = std::filesystem::file_size(path, ec);
+    if (ec || !file.open(path)) {
+        return "it cannot be read";
+    }
+    const int64_t version = gguf_find_key(file.gguf.get(), "fitq.version");
+    if (version < 0) {
+        return "llama-fitq did not make it";
+    }
+    if (gguf_get_kv_type(file.gguf.get(), version) != GGUF_TYPE_UINT32 || gguf_get_val_u32(file.gguf.get(), version) != 1) {
+        return "it needs a newer version";
+    }
+
+    // the model can be in several files
+    std::map<std::string, std::array<int64_t, GGML_MAX_DIMS>> shapes;
+    std::string prefix(4096, '\0');
+    int n_files = 1;
+    for (int i = 0; i < n_files; i++) {
+        std::string name = path_model;
+        if (i > 0) {
+            name.assign(4096, '\0');
+            llama_split_path(name.data(), name.size(), prefix.c_str(), i, n_files);
+        }
+        content model;
+        if (!model.open(name)) {
+            return ""; // loading the model gives the error message
+        }
+        const int64_t key = gguf_find_key(model.gguf.get(), "split.count");
+        if (i == 0 && key >= 0 && gguf_get_kv_type(model.gguf.get(), key) == GGUF_TYPE_UINT16) {
+            n_files = gguf_get_val_u16(model.gguf.get(), key);
+            if (n_files > 1 && llama_split_prefix(prefix.data(), prefix.size(), path_model.c_str(), 0, n_files) == 0) {
+                return "";
+            }
+        }
+        for (const char * k : { "general.architecture", "general.name" }) {
+            const int64_t a = gguf_find_key(file.gguf.get(), k);
+            const int64_t b = gguf_find_key(model.gguf.get(), k);
+            if (i == 0 && a >= 0 && gguf_get_kv_type(file.gguf.get(), a) != GGUF_TYPE_STRING) {
+                return "it is damaged";
+            }
+            if (i == 0 && a >= 0 && b >= 0 && gguf_get_kv_type(model.gguf.get(), b) == GGUF_TYPE_STRING && std::strcmp(gguf_get_val_str(file.gguf.get(), a), gguf_get_val_str(model.gguf.get(), b)) != 0) {
+                return std::string("it was made for ") + gguf_get_val_str(file.gguf.get(), a);
+            }
+        }
+        const char * rotated = "prism.hadamard.version";
+        if (i == 0 && gguf_find_key(file.gguf.get(), rotated) >= 0 && gguf_find_key(model.gguf.get(), rotated) >= 0) {
+            return "the model has rotated weights of its own";
+        }
+        for (ggml_tensor * t = ggml_get_first_tensor(model.ctx.get()); t; t = ggml_get_next_tensor(model.ctx.get(), t)) {
+            std::copy(t->ne, t->ne + GGML_MAX_DIMS, shapes[t->name].begin());
+        }
+    }
+    std::ifstream data(path, std::ios::binary);
+    for (ggml_tensor * t = ggml_get_first_tensor(file.ctx.get()); t; t = ggml_get_next_tensor(file.ctx.get(), t)) {
+        const int64_t id = gguf_find_tensor(file.gguf.get(), t->name);
+        if (gguf_get_data_offset(file.gguf.get()) + gguf_get_tensor_offset(file.gguf.get(), id) + ggml_nbytes(t) > size) {
+            return "it is not complete";
+        }
+        const std::string name = t->name;
+        const auto it = shapes.find(name);
+        const bool is_scale = name.size() > 6 && name.compare(name.size() - 6, 6, ".scale") == 0;
+        if (it == shapes.end() ? !is_scale : !std::equal(t->ne, t->ne + GGML_MAX_DIMS, it->second.begin())) {
+            return "the model has no " + name + " of this size";
+        }
+        if (is_scale && t->type == GGML_TYPE_F32) {
+            // --check-tensors would stop at these
+            std::vector<float> scale(ggml_nelements(t));
+            data.seekg((std::streamoff) (gguf_get_data_offset(file.gguf.get()) + gguf_get_tensor_offset(file.gguf.get(), id)));
+            data.read((char *) scale.data(), (std::streamsize) ggml_nbytes(t));
+            if (!data || std::any_of(scale.begin(), scale.end(), [](float x) { return !std::isfinite(x); })) {
+                return "it is damaged";
+            }
+        }
+    }
+
+    // the matrices with rotated inputs: the loader looks at them
+    // only after it has read all the data
+    const auto list = [&](const char * name, gguf_type type) {
+        const int64_t key = gguf_find_key(file.gguf.get(), name);
+        return key >= 0 && gguf_get_kv_type(file.gguf.get(), key) == GGUF_TYPE_ARRAY && gguf_get_arr_type(file.gguf.get(), key) == type ? key : -1;
+    };
+    const int64_t names  = list("prism.hadamard.weight_names", GGUF_TYPE_STRING);
+    const int64_t widths = list("prism.hadamard.sign_widths",  GGUF_TYPE_INT32);
+    const int64_t block  = gguf_find_key(file.gguf.get(), "prism.hadamard.block_size");
+    for (size_t i = 0; names >= 0 && i < gguf_get_arr_n(file.gguf.get(), names); i++) {
+        const ggml_tensor * w = ggml_get_tensor(file.ctx.get(), gguf_get_arr_str(file.gguf.get(), names, i));
+        if (!w || widths < 0 || block < 0 || gguf_get_kv_type(file.gguf.get(), block) != GGUF_TYPE_UINT32) {
+            return "it is damaged";
+        }
+        const int32_t * n = (const int32_t *) gguf_get_arr_data(file.gguf.get(), widths);
+        const uint32_t  b = gguf_get_val_u32(file.gguf.get(), block);
+        if (b == 0 || w->ne[0]%b != 0 || std::find(n, n + gguf_get_arr_n(file.gguf.get(), widths), w->ne[0]) == n + gguf_get_arr_n(file.gguf.get(), widths)) {
+            return "it is damaged";
+        }
+    }
+    return "";
+}
+
 void common_io_engine_plan(common_params & params) {
     auto & io = params.io_engine;
     for (const auto & text : io.warnings) {
@@ -2421,6 +2566,13 @@ void common_io_engine_plan(common_params & params) {
         return;
     }
     const int64_t t0 = ggml_time_us();
+
+    // first, genesis gets the options as they are
+    if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+        IO_WRN("%s", "reveries does not work with --split-mode tensor, genesis is used");
+        io = {};
+        return;
+    }
 
     if (params.no_host) {
         IO_WRN("%s", "--no-host is not used: reveries needs the experts in pinned memory, where the GPU can copy them from");
@@ -2433,6 +2585,16 @@ void common_io_engine_plan(common_params & params) {
         IO_WRN("--batch-size and --ubatch-size are too small for drafts of %d tokens, %d is used", n_draft, n_draft + 2);
         params.n_batch  = std::max(params.n_batch,  n_draft + 2);
         params.n_ubatch = std::max(params.n_ubatch, n_draft + 2);
+    }
+
+    if (!io.fixed_file.empty()) {
+        const std::string why = io_check_fitq(params.model.path, io.fixed_file);
+        if (why.empty()) {
+            params.model.shards.push_back(io.fixed_file);
+        } else {
+            IO_WRN("fixed-weights: %s is not used, %s", io.fixed_file.c_str(), why.c_str());
+            io.fixed_file.clear();
+        }
     }
 
     static const common_params standard = common_params();
@@ -2451,18 +2613,36 @@ void common_io_engine_plan(common_params & params) {
     wish.draft            = params.speculative.has_dft() || uses_mtp(params);
     wish.io               = io;
 
-    if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
-        IO_WRN("%s", "reveries does not work with --split-mode tensor, genesis is used");
-        io = {};
-        return;
-    }
-
     io_meter meter = { params, wish, {}, {}, 0 };
     common_io_need need;
     if (!meter.measure(IO_FIRST, need)) {
-        return; // loading the model gives the error message
+        if (io.fixed_file.empty()) {
+            return; // loading the model gives the error message
+        }
+        const std::string path = io.fixed_file;
+        io.fixed_file.clear();
+        wish.io.fixed_file.clear();
+        params.model.shards.pop_back();
+        meter.reset();
+        if (!meter.measure(IO_FIRST, need)) {
+            // not because of the file
+            io.fixed_file = path;
+            params.model.shards.push_back(path);
+            return;
+        }
+        IO_WRN("fixed-weights: %s is not used, the model cannot be loaded with it", path.c_str());
     }
     if (io_skip_gpus(meter, params)) {
+        meter.reset();
+        if (!meter.measure(IO_FIRST, need)) {
+            return;
+        }
+    }
+    if (ggml_backend_dev_t other = io.fixed_file.empty() ? nullptr : io_no_fitq(meter.devs)) {
+        IO_WRN("fixed-weights: %s is not used, %s has no kernels for it", io.fixed_file.c_str(), ggml_backend_dev_name(other));
+        io.fixed_file.clear();
+        wish.io.fixed_file.clear();
+        params.model.shards.pop_back();
         meter.reset();
         if (!meter.measure(IO_FIRST, need)) {
             return;
@@ -2609,8 +2789,20 @@ void common_io_engine_report(const common_params & params, const llama_context *
                 info.kv_heads_left, info.kv_heads_first, io.kv_heads.c_str());
         }
     };
+    const auto fixed_weights = [&]() {
+        if (info.fixed_tensors > 0) {
+            IO_WRN("  %-16s %s, %d matrices that every token needs take %s instead of %s%s: the answers change a little", "fixed-weights",
+                io.fixed_bits > 0 ? string_format("q%d", io.fixed_bits).c_str() : "from another file", info.fixed_tensors,
+                size_str((int64_t) info.fixed_bytes).c_str(), size_str((int64_t) info.fixed_bytes_file).c_str(), io.fixed_bits > 0 ? string_format(" (%.1f s)", info.fixed_seconds).c_str() : "");
+        } else {
+            IO_INF("  %-16s as in the file%s", "fixed-weights", io.fixed_bits > 0 ? string_format(", q%d makes none of them smaller", io.fixed_bits).c_str() : "");
+        }
+    };
     if (!io.idle.empty()) {
         IO_INF("reveries has nothing to move: %s", io.idle.c_str());
+        if (info.fixed_tensors > 0) {
+            fixed_weights();
+        }
         kv_heads();
         IO_INF("  %-16s %s", "gemv", gemv.c_str());
         IO_INF("  %-16s %s", "gemm", gemm.c_str());
@@ -2647,12 +2839,7 @@ void common_io_engine_report(const common_params & params, const llama_context *
     IO_INF("%s", "reveries runs:");
     IO_INF("  %-16s %s, the most used ones in %s of GPU memory%s", "experts", size_str((int64_t) info.expert_bytes).c_str(), size_str(cache).c_str(),
         lent > 0 ? (", and in " + size_str(lent) + " of the compute buffer while writing").c_str() : "");
-    if (info.fixed_tensors > 0) {
-        IO_WRN("  %-16s q%d, %d matrices that every token needs take %s instead of %s (%.1f s): the answers change a little", "fixed-weights", io.fixed_bits, info.fixed_tensors,
-            size_str((int64_t) info.fixed_bytes).c_str(), size_str((int64_t) info.fixed_bytes_file).c_str(), info.fixed_seconds);
-    } else {
-        IO_INF("  %-16s as in the file%s", "fixed-weights", io.fixed_bits > 0 ? string_format(", q%d makes none of them smaller", io.fixed_bits).c_str() : "");
-    }
+    fixed_weights();
     if (io.expert_ram > 0) {
         if (info.expert_ram > 0) {
             const int64_t ram    = (int64_t) info.expert_ram;
