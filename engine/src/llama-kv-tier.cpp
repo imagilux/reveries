@@ -61,7 +61,7 @@ llama_kv_tier::llama_kv_tier(uint32_t kv_size, uint32_t n_slots, int64_t row_siz
     }
 
     buf.reset(ggml_backend_buft_alloc_buffer(buft, host_size));
-    if (!buf) {
+    if (!buf || ggml_backend_buffer_get_type(buf.get()) != buft) {
         throw std::runtime_error(format("failed to allocate %.0f MiB of pinned memory for the KV cache", host_size/1048576.0));
     }
     // whole blocks, for direct I/O

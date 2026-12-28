@@ -7,6 +7,7 @@
 #include "gemm.cuh"
 #include "gemv.cuh"
 #include "mm.cuh"
+#include "replay.cuh"
 
 #include <algorithm>
 #include <type_traits>
@@ -783,8 +784,7 @@ static void fitq_blas(ggml_backend_cuda_context & ctx, const ggml_tensor * dst) 
         flat(y, y.data, GGML_TYPE_F32, n, n_tokens, n*sizeof(float));
         ggml_cuda_mul_mat_cublas(ctx, &w, &x, &y);
         if (!direct) {
-            CUDA_CHECK(cudaMemcpy2DAsync((float *) dst->data + row, dst->nb[1], res.get(), n*sizeof(float), n*sizeof(float), n_tokens,
-                cudaMemcpyDeviceToDevice, ctx.stream()));
+            ggml_cuda_replay_copy(ctx, (float *) dst->data + row, dst->nb[1], res.get(), n*sizeof(float), n*sizeof(float), n_tokens);
         }
     }
     ctx.tuned.n_gemm++;

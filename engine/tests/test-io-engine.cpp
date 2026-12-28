@@ -126,6 +126,17 @@ static void test_options() {
         CHECK(common_io_engine_help().find("ram-max=auto|off|SIZE") != std::string::npos, "help of ram-max");
     }
     CHECK(common_io_engine_parse("reveries,kv-paging").kv_paging == COMMON_IO_ON, "kv-paging");
+    {
+        // hkv: off unless asked, the answers change
+        auto io = common_io_engine_parse("reveries");
+        CHECK(!io.hkv && common_io_engine_to_llama(io).kv_recall == 0, "hkv is off");
+        io = common_io_engine_parse("reveries,hkv=on");
+        CHECK(io.warnings.empty() && io.hkv && common_io_engine_to_llama(io).kv_recall == 1024 && common_io_engine_str(io) == "reveries,hkv=on", "%s %s", join(io.warnings).c_str(), common_io_engine_str(io).c_str());
+        io = common_io_engine_parse("reveries,hkv=on,hkv-recall=256");
+        CHECK(io.warnings.empty() && common_io_engine_to_llama(io).kv_recall == 256 && common_io_engine_str(io) == "reveries,hkv=on,hkv-recall=256", "%s %s", join(io.warnings).c_str(), common_io_engine_str(io).c_str());
+        CHECK(common_io_engine_to_llama(common_io_engine_parse("reveries,hkv=on,hkv=off")).kv_recall == 0, "hkv=off after on");
+        CHECK(common_io_engine_help().find("hkv=on|off") != std::string::npos && common_io_engine_help().find("hkv-recall=N") != std::string::npos, "help of hkv");
+    }
 
     CHECK(common_io_engine_parse("reveries").cache_routing == 0.0f && common_io_engine_to_llama(common_io_engine_parse("reveries")).cache_routing == 0.0f, "cache-routing is off");
     const std::pair<const char *, float> routings[] = { { "10%", 0.10f }, { "25", 0.25f }, { "2.5%", 0.025f }, { "100%", 1.0f }, { "off", 0.0f }, { "0%", 0.0f } };
@@ -189,6 +200,7 @@ static void test_options() {
             "gemv=fast", "gemv=", "gemm=fast", "gemm=", "cpu-share=half", "cpu-share=", "ram-lock=sometimes", "ram-lock=", "fuse=more", "fuse=", "replay=fast", "replay=", "short-list=2", "short-list=", "cache-routing", "cache-routing=", "cache-routing=-5%", "cache-routing=150%", "cache-routing=auto", "cache-routing=auto:", "cache-routing=auto:0%", "cache-routing=auto:-5%", "cache-routing=auto:lots", "cache-routing=auto:200%", "cache-routing=lots", "cache-routing=10x", "cache-routing=on",
             "draft-vocab=some", "draft-vocab=", "draft-pass=two", "draft-depth=3", "draft-depth=", "draft-copy=31", "draft-copy=100", "draft-copy=-2", "draft-copy=lots", "draft-copy=",
             "ram-max=lots", "ram-max=0", "ram-max=-1G", "ram-max=", "ram-max",
+            "hkv=auto", "hkv=", "hkv-recall=0", "hkv-recall=1025", "hkv-recall=-1", "hkv-recall=many", "hkv-recall=", "hkv-recall",
             "fixed-weights=q4", "fixed-weights=6", "fixed-weights=on", "fixed-weights=", "fixed-weights" }) {
         const auto io = common_io_engine_parse(std::string("reveries,") + bad);
         std::string name = bad;
@@ -336,6 +348,7 @@ struct fake {
     int  n_measured   = 0;
     double kv_heads   = 0.0;  // bytes per token, heads move older ones to RAM
     uint32_t window   = 8192; // of these heads: smaller contexts stay whole
+    bool     hkv      = false; // all tokens in RAM too, 10/17 of their bytes on the GPU
     int64_t  work     = 0;    // of 4096 tokens, for large products
 
     bool measure(const common_io_sizes & s, common_io_need & need) {
@@ -357,7 +370,8 @@ struct fake {
         const bool    tensor  = s.prefetch_prompt && s.one_tensor && need.why_prefetch_prompt.empty() && m.tensors > 0;
         const int64_t layers  = !ram ? 0 : tensor ? m.layer/m.tensors : m.layer*(s.prefetch_prompt && s.two_layers && need.why_prefetch_prompt.empty() && s.cache > 0 && s.n_ubatch >= 2048 ? 2 : 1);
         const int64_t compute = layers + (int64_t) s.n_ubatch*300*1024 + (paged ? 0 : (int64_t) s.n_ubatch*s.n_ctx*2);
-        const double heads = !paged && s.kv_windows && window + s.n_ubatch < s.n_ctx ? std::min(kv_heads, 0.8*m.kv_gpu) : 0.0; // in RAM
+        const double heads = paged || !s.kv_windows || kv_heads <= 0.0 ? 0.0 : hkv ? m.kv_gpu : window + s.n_ubatch < s.n_ctx ? std::min(kv_heads, 0.8*m.kv_gpu) : 0.0; // in RAM
+        const double saved = hkv ? heads*7/17 : heads;
         // the layers are split by the free memory
         double rest = 0.0;
         for (size_t i = 0; i < n; i++) {
@@ -365,7 +379,7 @@ struct fake {
             const double part = (double) pc.gpus[i]/sum;
             const int64_t base = s.fixed_bits > 0 && s.fixed_bits < 8 ? m.base*(2*s.fixed_bits + 1)/17 : m.base; // the file has 8 bits
             g.model   = (int64_t) (part*(base + (ram ? 0 : m.experts) + (has_draft && s.draft ? m.draft : 0)));
-            g.context = (int64_t) (part*(paged ? m.kv_index : m.kv_gpu - heads)*s.n_ctx) + 100*MiB;
+            g.context = (int64_t) (part*(paged ? m.kv_index : m.kv_gpu - saved)*s.n_ctx) + 100*MiB;
             g.compute = compute;
             g.lent    = ram && s.cache > 0 && pc.two_queues && s.n_ubatch > 32 ? compute*9/10 : 0;
             g.work    = work*s.n_ubatch/4096;
@@ -379,6 +393,7 @@ struct fake {
         // rows in a file: one step's rows and the maps stay in RAM
         need.ram_context    = !paged ? 0 : s.kv_share <= 0.0 ? (int64_t) (m.kv_ram*s.n_ctx) : (int64_t) (m.kv_ram*s.n_ctx*std::max(s.kv_share, 0.1)) + 64*MiB;
         need.ram_heads      = (int64_t) (heads*s.n_ctx);
+        need.hkv            = hkv && heads > 0.0;
         need.ram_context   += need.ram_heads;
         need.ram_compute    = 150*MiB;
         need.expert_ram_min = m.step_min;
@@ -413,6 +428,11 @@ static void check_heads(const common_io_wish & wish, const common_io_pc & pc, co
         return;
     }
     if (!plan.idle.empty()) {
+        return;
+    }
+    // with more room on the GPU fewer weights lose bits, or none
+    CHECK(s.fixed_bits == w.fixed_bits || without.forced || (w.fixed_bits > 0 && (s.fixed_bits == 0 || s.fixed_bits > w.fixed_bits)), "weights in %d bits, without the option %d, %s", s.fixed_bits, w.fixed_bits, info.c_str());
+    if (s.fixed_bits != w.fixed_bits) {
         return;
     }
     const auto experts = [&](const common_io_sizes & x) { return !x.mapped ? f.m.experts : std::min(x.expert_ram + x.expert_cached, f.m.experts); };
@@ -478,7 +498,7 @@ static void check_plan(const common_io_wish & wish, const common_io_pc & pc, fak
             CHECK(need.gpus[i].total() <= pc.gpus[i], "GPU %zu: %" PRId64 " of %" PRId64 " MiB, %s", i, need.gpus[i].total()/MiB, pc.gpus[i]/MiB, info.c_str());
         }
         CHECK(heads_fit(wish, pc, need), "%" PRId64 " MiB for the heads, %s", need.ram_heads/MiB, info.c_str());
-        CHECK(s.kv_windows || mentions(plan.warnings, "kv-heads"), "%s", info.c_str());
+        CHECK(s.kv_windows || mentions(plan.warnings, f.hkv ? "hkv is off" : "kv-heads"), "%s", info.c_str());
     }
     if (!plan.idle.empty()) {
         CHECK(!s.kv_paging && !s.prefetch_token && !s.prefetch_prompt && !s.lookup_gpu && s.expert_ram == 0, "%s", info.c_str());
@@ -512,7 +532,7 @@ static void check_plan(const common_io_wish & wish, const common_io_pc & pc, fak
     } else {
         CHECK(plan.ram_cap == 0, "no limit, %s", info.c_str());
     }
-    CHECK(s.kv_windows || (f.kv_heads > 0.0 && mentions(plan.warnings, "kv-heads")), "%s", info.c_str());
+    CHECK(s.kv_windows || (f.kv_heads > 0.0 && mentions(plan.warnings, f.hkv ? "hkv is off" : "kv-heads")), "%s", info.c_str());
     CHECK(heads_fit(wish, pc, need), "%" PRId64 " MiB for the heads, %s", need.ram_heads/MiB, info.c_str());
     CHECK(s.cache >= std::min(wish.cache > 0 ? wish.cache : GiB, 200*MiB) && s.n_ctx > 0 && s.n_ubatch > 0, "%s", info.c_str());
     CHECK(s.expert_ram == 0 || s.mapped, "%s", info.c_str());
@@ -1027,6 +1047,26 @@ static void test_ram_max() {
         check("smaller batches cut more", 11*GiB, 18*GiB, 48, w, 0, 100000 - 2048, [](const common_io_plan & p) { return p.idle.empty() && !p.sizes.kv_windows; });
     }
     {
+        // hkv: all tokens in RAM, or it is off
+        fake_model m = models[2];
+        m.kv_gpu = 34.0*1024;
+        for (const auto & [ram, ram_max, on] : std::initializer_list<std::tuple<int64_t, int64_t, bool>> {
+                { 58*GiB, -1, true }, { 20*GiB, -1, false }, { 24*GiB, -1, true }, { 58*GiB, 15*GiB, false }, { 58*GiB, 16*GiB, true }, { 58*GiB, 0, true } }) {
+            common_io_pc some = pc;
+            some.ram = ram;
+            common_io_wish w = open;
+            w.n_ctx      = 131072;
+            w.io.ram_max = ram_max;
+            fake f { m, some };
+            f.kv_heads = 1.0;
+            f.hkv      = true;
+            const std::string what = "hkv, " + std::to_string(ram/GiB) + " GiB of RAM, ram-max " + std::to_string(ram_max/MiB);
+            check_plan(w, some, f, what);
+            const auto plan = decide(w, some, f);
+            CHECK(plan.idle.empty() && plan.sizes.n_ctx == 131072 && plan.sizes.kv_windows == on && mentions(plan.warnings, "hkv is off") == !on, "%s: windows %d, idle '%s' %s", what.c_str(), plan.sizes.kv_windows, plan.idle.c_str(), join(plan.warnings).c_str());
+        }
+    }
+    {
         // kv-ram above the limit: lowered, the rest in a file
         common_io_wish w = open;
         w.n_ctx      = 262144;
@@ -1067,8 +1107,9 @@ static void test_heads_ram() {
         io.kv_heads   = "heads.txt";
         io.kv_windows = windows;
         io.ram_max    = ram_max;
-        const int64_t got = common_io_engine_to_llama(io).kv_heads_ram;
-        CHECK(got == expected, "windows %d, ram-max %lld: %lld instead of %lld", windows, (long long) ram_max, (long long) got, (long long) expected);
+        const auto    p   = common_io_engine_to_llama(io);
+        const int64_t got = p.kv_heads_ram;
+        CHECK(got == expected && p.kv_recall_ram == expected, "windows %d, ram-max %lld: %lld and %lld instead of %lld", windows, (long long) ram_max, (long long) got, (long long) p.kv_recall_ram, (long long) expected);
     }
 }
 
@@ -1077,6 +1118,7 @@ static void test_random(size_t n) {
     std::mt19937 rng_cap(99);
     std::mt19937 rng_bits(5);
     std::mt19937 rng_heads(7);
+    std::mt19937 rng_hkv(11);
     std::mt19937 rng_work(3);
     const int32_t weights[] = { 0, 0, 0, -1, -1, 8, 6, 5 };
     const int64_t caps[] = { 0, 2*GiB, 8*GiB, 24*GiB, 50*GiB, 300*GiB };
@@ -1133,6 +1175,7 @@ static void test_random(size_t n) {
         f.has_draft    = rng() % 2 == 0;
         f.kv_heads     = rng_heads() % 3 != 0 ? 0.0 : 1024.0*(1 + rng_heads() % 48);
         f.window       = 1024*(8 + rng_heads() % 120);
+        f.hkv          = rng_hkv() % 2 == 0;
         f.work         = rng_work() % 2 == 0 ? 0 : (int64_t) (rng_work() % 900)*MiB;
         w.draft        = f.has_draft;
         std::string what = std::string(m.name) + " #" + std::to_string(i) + ", GPUs";

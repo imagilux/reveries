@@ -27,7 +27,14 @@ void ggml_cuda_replay_copy(ggml_backend_cuda_context & ctx, void * dst, size_t d
     const size_t bits = (size_t) dst | (size_t) src | width | (height > 1 ? dst_pitch | src_pitch : 0);
     const size_t size = bits % 16 == 0 ? 16 : bits % 4 == 0 ? 4 : 1;
     const uint64_t n  = width/size;
-    if (!ctx.replay_on || n == 0 || height == 0 || n*height > UINT32_MAX/2) {
+#ifdef GGML_USE_HIP
+    // when HIP updates a graph and a plain copy becomes one with
+    // gaps, it can read wrong rows or crash
+    const bool own = ctx.replay_on || (ctx.reveries && height > 1);
+#else
+    const bool own = false;
+#endif
+    if (!own || n == 0 || height == 0 || n*height > UINT32_MAX/2) {
         if (height == 1) {
             CUDA_CHECK(cudaMemcpyAsync(dst, src, width, cudaMemcpyDeviceToDevice, ctx.stream()));
         } else {

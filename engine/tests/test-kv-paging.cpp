@@ -11,6 +11,7 @@
 #include <cstring>
 #include <numeric>
 #include <random>
+#include <thread>
 #include <vector>
 
 static int n_ok   = 0;
@@ -573,6 +574,224 @@ static void run_list(ggml_backend_t backend, int64_t n_kv, int64_t n_tokens, int
     check(got == want, "other cells", name);
 }
 
+struct recall_params {
+    int64_t n_embd;   // of a head
+    int64_t n_head;
+    int64_t n_head_kv;
+    int64_t n_kv;
+    int64_t n_tokens;
+    int32_t share;    // more than 1/share: read from RAM
+    bool    bias;
+};
+
+// all rows in RAM in 8 bits, on the device in 5 and 4: what
+// the device stores, and attention that reads some rows again
+static void run_recall(ggml_backend_t backend, const recall_params & p) {
+    const int64_t n_embd = p.n_embd, n_head = p.n_head, n_head_kv = p.n_head_kv, n_kv = p.n_kv, n_tokens = p.n_tokens;
+    const int64_t n_row = n_embd*n_head_kv, n_step = 256, n_bins = 40;
+    const std::string name = "recall: n_embd=" + std::to_string(n_embd) + " n_head=" + std::to_string(n_head) + "/" + std::to_string(n_head_kv) + " n_kv=" + std::to_string(n_kv) +
+        " n_tokens=" + std::to_string(n_tokens) + " share=1/" + std::to_string(p.share) + (p.bias ? " bias" : "");
+    const size_t row8 = ggml_row_size(GGML_TYPE_Q8_0, n_row);
+    const ggml_type low[2] = { GGML_TYPE_Q5_0, GGML_TYPE_Q4_0 }; // K, V
+    const size_t row_low[2] = { ggml_row_size(low[0], n_row), ggml_row_size(low[1], n_row) };
+    ggml_backend_buffer_ptr host(ggml_backend_buft_alloc_buffer(ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backend)), 2*n_kv*row8));
+    uint8_t * full = (uint8_t *) ggml_backend_buffer_get_base(host.get());
+    memset(full, 0xff, 2*n_kv*row8);
+    const int64_t addr[2] = { (intptr_t) full, (intptr_t) (full + n_kv*row8) };
+
+    ggml_init_params ip = { 64*ggml_tensor_overhead() + 3*ggml_graph_overhead(), nullptr, true };
+    ggml_context_ptr ctx_ptr(ggml_init(ip));
+    ggml_context * ctx = ctx_ptr.get();
+    ggml_tensor * kc    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  n_row, n_step);
+    ggml_tensor * vc    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  n_row, n_step);
+    ggml_tensor * cell  = ggml_new_tensor_1d(ctx, GGML_TYPE_I64,  n_step);
+    ggml_tensor * k     = ggml_new_tensor_2d(ctx, low[0], n_row, n_kv);
+    ggml_tensor * v     = ggml_new_tensor_2d(ctx, low[1], n_row, n_kv);
+    ggml_tensor * q     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32,  n_embd, n_tokens, n_head);
+    ggml_tensor * mask  = ggml_new_tensor_2d(ctx, GGML_TYPE_F16,  n_kv, n_tokens);
+    ggml_tensor * sinks = ggml_new_tensor_1d(ctx, GGML_TYPE_F32,  n_head);
+    ggml_tensor * bias  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32,  n_bins, n_head, n_tokens);
+    ggml_tensor * bins  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32,  n_kv, n_tokens);
+
+    ggml_tensor * a_store[] = { kc, vc, cell, k, v };
+    ggml_tensor * stored = ggml_custom_4d(ctx, GGML_TYPE_I32, 1, 1, 1, 1, a_store, 5, nullptr, 1, const_cast<char *>("ggml_internal_kv_store8"));
+    memcpy(&stored->op_params[GGML_INTERNAL_OP_PARAMS], addr, sizeof(addr));
+    const float scale = 1.0f/sqrtf(n_embd);
+    // all tokens in one pass, and the second one alone
+    const auto attn = [&](int64_t first, int64_t n) {
+        const auto rows_of = [&](ggml_tensor * t) { return ggml_view_3d(ctx, t, n_embd, n_kv, n_head_kv, t->nb[1], t->nb[1]/n_head_kv, 0); };
+        ggml_tensor * args[] = {
+            ggml_view_3d(ctx, q, n_embd, n, n_head, q->nb[1], q->nb[2], first*q->nb[1]), rows_of(k), rows_of(v),
+            ggml_view_2d(ctx, mask, n_kv, n, mask->nb[1], first*mask->nb[1]), p.bias ? sinks : nullptr, nullptr,
+            p.bias ? ggml_view_3d(ctx, bias, n_bins, n_head, n, bias->nb[1], bias->nb[2], first*bias->nb[2]) : nullptr,
+            p.bias ? ggml_view_2d(ctx, bins, n_kv, n, bins->nb[1], first*bins->nb[1]) : nullptr,
+        };
+        ggml_tensor * res = ggml_custom_4d(ctx, GGML_TYPE_F32, n_embd, n_head, n, 1, args, 8, nullptr, 1, const_cast<char *>("ggml_internal_kv_recall"));
+        int32_t * params = &res->op_params[GGML_INTERNAL_OP_PARAMS];
+        memcpy(params, &scale, sizeof(scale));
+        params[1] = p.share;
+        memcpy(params + 2, addr, sizeof(addr));
+        return res;
+    };
+    const int64_t one = n_tokens > 1 ? 1 : 0;
+    ggml_tensor * all   = attn(0, n_tokens);
+    ggml_tensor * alone = attn(one, 1);
+    ggml_cgraph * gf_store = ggml_new_graph(ctx);
+    ggml_cgraph * gf       = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf_store, stored);
+    ggml_build_forward_expand(gf, all);
+    ggml_build_forward_expand(gf, alone);
+    if (!ggml_backend_supports_op(backend, stored) || !ggml_backend_supports_op(backend, all)) {
+        printf("%s: not for this GPU\n", name.c_str());
+        return;
+    }
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx, backend));
+
+    std::mt19937 rng((uint32_t) (n_kv + 7*n_embd + 31*n_head + n_tokens));
+    std::normal_distribution<float> normal;
+    std::vector<int64_t> cells(n_kv);
+    std::iota(cells.begin(), cells.end(), 0);
+    std::shuffle(cells.begin(), cells.end(), rng);
+    std::vector<float>   d[2] = { std::vector<float>(n_kv*n_row), std::vector<float>(n_kv*n_row) }; // in 8 bits
+    std::vector<uint8_t> want8(2*n_kv*row8), want[2] = { std::vector<uint8_t>(n_kv*row_low[0]), std::vector<uint8_t>(n_kv*row_low[1]) };
+    std::vector<float>   rows(n_step*n_row);
+    for (int64_t i = 0; i < n_kv; i += n_step) {
+        for (int is_v = 0; is_v < 2; ++is_v) {
+            for (int64_t j = 0; j < n_step; ++j) {
+                float * x = rows.data() + j*n_row;
+                for (int64_t c = 0; c < n_row; ++c) {
+                    x[c] = (i + j) % 97 == 5 && c < 32 ? 0.0f : normal(rng);
+                }
+                const size_t at = (is_v*n_kv + cells[i + j]);
+                float * y = d[is_v].data() + cells[i + j]*n_row;
+                ggml_quantize_chunk(GGML_TYPE_Q8_0, x, want8.data() + at*row8, 0, 1, n_row, nullptr);
+                ggml_get_type_traits(GGML_TYPE_Q8_0)->to_float(want8.data() + at*row8, y, n_row);
+                ggml_quantize_chunk(low[is_v], y, want[is_v].data() + cells[i + j]*row_low[is_v], 0, 1, n_row, nullptr);
+            }
+            ggml_backend_tensor_set(is_v ? vc : kc, rows.data(), 0, rows.size()*sizeof(float));
+        }
+        ggml_backend_tensor_set(cell, cells.data() + i, 0, n_step*sizeof(int64_t));
+        if (ggml_backend_graph_compute(backend, gf_store) != GGML_STATUS_SUCCESS) {
+            check(false, "compute failed", name);
+            return;
+        }
+    }
+    check(memcmp(full, want8.data(), want8.size()) == 0, "other rows in RAM", name);
+    for (int is_v = 0; is_v < 2; ++is_v) {
+        std::vector<uint8_t> have(want[is_v].size());
+        ggml_backend_tensor_get(is_v ? v : k, have.data(), 0, have.size());
+        check(have == want[is_v], "other rows on the device", name);
+    }
+
+    // half of the queries look for a few rows, the others for none
+    std::vector<float>       d_q(n_embd*n_tokens*n_head), d_sinks(n_head), d_bias(n_bins*n_head*n_tokens);
+    std::vector<ggml_fp16_t> d_mask(n_kv*n_tokens);
+    std::vector<int32_t>     d_bins(n_kv*n_tokens);
+    for (int64_t t = 0; t < n_tokens; ++t) {
+        for (int64_t h = 0; h < n_head; ++h) {
+            float * x = d_q.data() + (h*n_tokens + t)*n_embd;
+            const float * row = d[0].data() + (rng() % n_kv)*n_row + h*n_head_kv/n_head*n_embd;
+            const float   f   = h % 2 ? 0.2f + 0.1f*(h % 8) : 0.0f;
+            for (int64_t c = 0; c < n_embd; ++c) {
+                x[c] = normal(rng) + f*row[c];
+            }
+        }
+        for (int64_t i = 0; i < n_kv; ++i) {
+            d_mask[t*n_kv + i] = ggml_fp32_to_fp16(n_kv > 256 && (i + t) % 11 == 3 ? -INFINITY : 0.0f);
+            d_bins[t*n_kv + i] = (int32_t) (rng() % (n_bins + 2)) - 1; // the first and the last have no bias
+        }
+    }
+    for (float & x : d_sinks) {
+        x = normal(rng);
+    }
+    for (float & x : d_bias) {
+        x = normal(rng);
+    }
+    ggml_backend_tensor_set(q,     d_q.data(),     0, ggml_nbytes(q));
+    ggml_backend_tensor_set(mask,  d_mask.data(),  0, ggml_nbytes(mask));
+    ggml_backend_tensor_set(sinks, d_sinks.data(), 0, ggml_nbytes(sinks));
+    ggml_backend_tensor_set(bias,  d_bias.data(),  0, ggml_nbytes(bias));
+    ggml_backend_tensor_set(bins,  d_bins.data(),  0, ggml_nbytes(bins));
+    if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
+        check(false, "compute failed", name);
+        return;
+    }
+    std::vector<float> got(ggml_nelements(all)), got_one(ggml_nelements(alone));
+    ggml_backend_tensor_get(all,   got.data(),     0, ggml_nbytes(all));
+    ggml_backend_tensor_get(alone, got_one.data(), 0, ggml_nbytes(alone));
+    check(memcmp(got.data() + one*n_embd*n_head, got_one.data(), ggml_nbytes(alone)) == 0, "a token alone gets other numbers", name);
+
+    // the same on the CPU
+    std::vector<float> d4[2];
+    for (int is_v = 0; is_v < 2; ++is_v) {
+        d4[is_v].resize(n_kv*n_row);
+        ggml_get_type_traits(low[is_v])->to_float(want[is_v].data(), d4[is_v].data(), n_kv*n_row);
+    }
+    struct results {
+        double  err = 0.0, sum = 0.0, err4 = 0.0;
+        int64_t n_read = 0;
+    };
+    std::vector<results>     of_thread(4);
+    std::vector<std::thread> threads;
+    for (results & r : of_thread) {
+        threads.emplace_back([&, first = &r - of_thread.data()]() {
+            std::vector<double> s(n_kv), base(n_kv);
+            for (int64_t j = first; j < n_tokens*n_head; j += (int64_t) of_thread.size()) {
+                const int64_t t = j/n_head, h = j % n_head;
+                const float * x  = d_q.data() + (h*n_tokens + t)*n_embd;
+                const int64_t at = h*n_head_kv/n_head*n_embd;
+                const auto score = [&](const std::vector<float> & rows, int64_t i) {
+                    double res = 0.0;
+                    for (int64_t c = 0; c < n_embd; ++c) {
+                        res += (double) x[c]*rows[i*n_row + at + c];
+                    }
+                    return res*scale + base[i];
+                };
+                double total = p.bias ? exp((double) d_sinks[h]) : 0.0;
+                for (int64_t i = 0; i < n_kv; ++i) {
+                    const int32_t b = d_bins[t*n_kv + i];
+                    base[i] = ggml_fp16_to_fp32(d_mask[t*n_kv + i]) + (p.bias && b >= 0 && b < n_bins ? d_bias[(t*n_head + h)*n_bins + b] : 0.0f);
+                    s[i]    = std::isinf(base[i]) ? base[i] : score(d4[0], i);
+                    total  += exp(s[i]);
+                }
+                std::vector<double> res(n_embd, 0.0), res4(n_embd, 0.0);
+                double total_new = p.bias ? exp((double) d_sinks[h]) : 0.0;
+                for (int64_t i = 0; i < n_kv; ++i) {
+                    const bool   read = exp(s[i])*p.share > total;
+                    const double w4   = exp(s[i]);
+                    const double w    = read ? exp(score(d[0], i)) : w4;
+                    const std::vector<float> & from = read ? d[1] : d4[1];
+                    for (int64_t c = 0; c < n_embd && w4 > 0.0; ++c) {
+                        res [c] += w *from [i*n_row + at + c];
+                        res4[c] += w4*d4[1][i*n_row + at + c];
+                    }
+                    total_new += w;
+                    r.n_read  += read;
+                }
+                const float * y = got.data() + (t*n_head + h)*n_embd;
+                for (int64_t c = 0; c < n_embd; ++c) {
+                    const double z = res[c]/total_new;
+                    r.err  += (y[c] - z)*(y[c] - z);
+                    r.err4 += (y[c] - res4[c]/total)*(y[c] - res4[c]/total);
+                    r.sum  += z*z;
+                }
+            }
+        });
+    }
+    double err = 0.0, sum = 0.0, err4 = 0.0;
+    int64_t n_read = 0;
+    for (size_t i = 0; i < threads.size(); ++i) {
+        threads[i].join();
+        err    += of_thread[i].err;
+        sum    += of_thread[i].sum;
+        err4   += of_thread[i].err4;
+        n_read += of_thread[i].n_read;
+    }
+    printf("%s: error %.1e, %.1f rows read again per query, without them %.1e\n", name.c_str(), err/sum, 1.0*n_read/(n_tokens*n_head), err4/sum);
+    check(err/sum < 1e-8, "other results", name);
+    check((p.share == 1) == (err4/sum < 1e-8), "rows were not read again as expected", name);
+}
+
 // K and V in host slots found through a map:
 // store, load of picks, load of a range, pool fill
 static void run_map(ggml_backend_t backend, int64_t n_kv, int64_t n_slots, int64_t n_tokens, int64_t n_top, int n_planes = 2) {
@@ -912,6 +1131,25 @@ int main(int argc, char ** argv) {
         ggml_backend_ptr backend(ggml_backend_dev_init(dev, nullptr));
         printf("testing %s (%s)\n", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev));
         n_dev++;
+        const auto recall = [&]() {
+            for (int64_t n_kv : { 256, 2304, 16384 }) {
+                for (int64_t n_tokens : { 1, 3, 32 }) {
+                    if (!mine()) {
+                        continue;
+                    }
+                    for (bool bias : { false, true }) {
+                        run_recall(backend.get(), { 128, 24, 8, n_kv, n_tokens, 1024, bias });
+                        run_recall(backend.get(), { 64,   8, 8, n_kv, n_tokens, 256,  bias });
+                        run_recall(backend.get(), { 256,  8, 1, n_kv, n_tokens, 16,   bias });
+                        run_recall(backend.get(), { 128,  6, 3, n_kv, n_tokens, 1,    bias });
+                    }
+                }
+            }
+        };
+        if (argc > 1 && strcmp(argv[1], "recall") == 0) {
+            recall();
+            continue;
+        }
         if (argc > 1 && strcmp(argv[1], "bench") == 0) {
             for (int64_t n_kv : { 2048, 16384, 65536, 262144 }) {
                 for (int64_t n_tokens : { 1, 2 }) {
@@ -980,6 +1218,7 @@ int main(int argc, char ** argv) {
                 }
             }
         }
+        recall();
         run(backend.get(), { 8192,  33, 33, 4, 0.05f, false, true  }); // fewer visible cells than picks
         run(backend.get(), { 65536, 33, 33, 4, 0.02f, false, true  });
         run(backend.get(), { 65536, 33, 33, 4, 0.13f, false, false }); // about as many

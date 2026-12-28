@@ -3,6 +3,8 @@
 //   test-gpu-options replay
 //   test-gpu-options tokens
 // shows up to how many tokens a pass keeps the numbers of one
+//   test-gpu-options sums
+// shows the error of llama.cpp's attention over many cells
 //   test-gpu-options bench [quick] [PARAMS] [TYPE] [KxROWS[xN]]
 // times the products with other device params, as CSV
 
@@ -179,10 +181,11 @@ struct attention {
     bool      sinks   = false;
     float     scale   = 0.5f;
     int64_t   tokens  = 16;    // in all
+    int64_t   masks   = 1;     // that the heads take in turn
 
     std::string name() const {
         return "attention " + std::string(ggml_type_name(type)) + " " + std::to_string(cells) + " cells, " + std::to_string(heads) + "/" +
-            std::to_string(heads_kv) + " heads of " + std::to_string(dim) + (streams > 1 ? ", streams" : "") + (bins ? ", bias" : "") + (sinks ? ", sinks" : "");
+            std::to_string(heads_kv) + " heads of " + std::to_string(dim) + (streams > 1 ? ", streams" : "") + (bins ? ", bias" : "") + (sinks ? ", sinks" : "") + (masks > 1 ? ", masks" : "");
     }
 
     ggml_tensor * build(const graph_builder & b, int64_t first, int64_t n) const {
@@ -194,10 +197,10 @@ struct attention {
         ggml_tensor * k = cache();
         ggml_tensor * v = cache();
         ggml_tensor * q = b.input(GGML_TYPE_F32, dim, heads, tokens*streams);
-        ggml_tensor * m = b.input(GGML_TYPE_F16, cells, tokens, streams);
+        ggml_tensor * m = b.input(GGML_TYPE_F16, cells, tokens, streams*masks);
         ggml_set_name(m, "mask");
         q = ggml_view_4d(c, q, dim, heads, n, streams, q->nb[1], q->nb[2], q->nb[2]*tokens, first*q->nb[2]);
-        m = ggml_view_4d(c, m, cells, n, 1, streams, m->nb[1], m->nb[2], m->nb[2], first*m->nb[1]);
+        m = ggml_view_4d(c, m, cells, n, masks, streams, m->nb[1], m->nb[2], m->nb[2]*masks, first*m->nb[1]);
         ggml_tensor * cur = ggml_flash_attn_ext(c, ggml_permute(c, q, 0, 2, 1, 3), k, v, ggml_cont(c, m), scale, 0.0f, 0.0f);
         if (bins > 0) {
             ggml_tensor * bias = b.input(GGML_TYPE_F32, bins, heads, tokens);
@@ -215,7 +218,7 @@ struct attention {
 
 static std::vector<attention> make_attention() {
     std::vector<attention> res;
-    for (ggml_type type : { GGML_TYPE_Q8_0, GGML_TYPE_Q5_0, GGML_TYPE_Q4_0 }) {
+    for (ggml_type type : { GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q5_0, GGML_TYPE_Q4_0 }) {
         for (int64_t dim : { 64, 128, 256 }) {
             res.push_back({ type, dim, 8,  8, 256 });
             res.push_back({ type, dim, 8,  4, 4096,  1, 0,   false, 0.01f }); // all cells count
@@ -224,6 +227,7 @@ static std::vector<attention> make_attention() {
             res.push_back({ type, dim, 5,  1, 32,    2 });
         }
         res.push_back({ type, 128, 6, 2, 50016, 1, 1025, true });
+        res.push_back({ type, 128, 8, 4, 512, 1, 0, true, 0.5f, 16, 4 });
     }
     return res;
 }
@@ -373,9 +377,11 @@ static std::vector<test> make_tests() {
 
     // the activation of the experts, alone and with a product
     for (attention a : make_attention()) {
-        for (int64_t tokens : { 1, 2, 5, 16, 17 }) {
+        for (int64_t tokens : { 1, 2, 5, 16, 17, 100 }) {
             a.tokens = tokens;
-            res.push_back({ a.name() + ", tokens " + str(tokens), tokens <= 16 ? GEMV : 0, 0, [=](const graph_builder & b) {
+            // the condition of llama.cpp's kernel for prompts
+            const bool prompts = tokens > 16 && a.heads > a.heads_kv && a.cells % 256 == 0 && a.masks == 1;
+            res.push_back({ a.name() + ", tokens " + str(tokens), tokens <= 16 ? GEMV : prompts ? GEMM : 0, 0, [=](const graph_builder & b) {
                 return a.build(b, 0, a.tokens);
             }, 5e-4 }); // both round the queries to 8 bits
         }
@@ -533,6 +539,139 @@ static void test_tokens(ggml_backend_dev_t dev, bool show, int part, int n_part)
         }
         if (show) {
             printf("  %-52s same for:%s\n", op.name.c_str(), good.c_str());
+        }
+    }
+}
+
+// a plain copy and one with gaps take turns in a captured graph
+// (HIP can crash there)
+static void test_gaps(ggml_backend_dev_t dev) {
+    for (const char * params : { "reveries", "reveries,replay" }) {
+        ggml_backend_ptr backend(ggml_backend_dev_init(dev, params));
+        const int64_t width = 256, rows = 4, stride = 16;
+        std::vector<uint8_t> mem(16*ggml_tensor_overhead() + ggml_graph_overhead());
+        std::vector<float>   data(width*stride*rows);
+        for (size_t i = 0; i < data.size(); ++i) {
+            data[i] = (float) i;
+        }
+        int n_wrong = 0;
+        for (int i = 0; i < 200; ++i) {
+            const int64_t step = i % 2 == 0 ? 1 : 1 + i % (stride - 1);
+            ggml_init_params ip = { mem.size(), mem.data(), true };
+            ggml_context_ptr ctx(ggml_init(ip));
+            ggml_tensor * x   = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, width, stride*rows);
+            ggml_tensor * out = ggml_scale(ctx.get(), ggml_cont(ctx.get(), ggml_view_2d(ctx.get(), x, width, rows, step*x->nb[1], 0)), 2.0f);
+            ggml_cgraph * gf  = ggml_new_graph(ctx.get());
+            ggml_build_forward_expand(gf, out);
+            ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend.get()));
+            ggml_backend_tensor_set(x, data.data(), 0, ggml_nbytes(x));
+            std::vector<float> got(width*rows);
+            bool ok = true;
+            for (int j = 0; j < 3; ++j) {
+                ok = ok && ggml_backend_graph_compute(backend.get(), gf) == GGML_STATUS_SUCCESS;
+                ggml_backend_tensor_get(out, got.data(), 0, ggml_nbytes(out));
+                for (int64_t c = 0; ok && c < width*rows; ++c) {
+                    ok = got[c] == 2.0f*data[c/width*step*width + c % width];
+                }
+            }
+            n_wrong += !ok;
+        }
+        check(n_wrong == 0, "copies with gaps", std::to_string(n_wrong) + " of 200 wrong");
+    }
+}
+
+// many cells with about the same weight: 16 bits are not enough
+// for their sums. Against a plain calculation
+static void test_sums(ggml_backend_dev_t dev, bool show) {
+    ggml_backend_ptr backend(ggml_backend_dev_init(dev, show ? "reveries" : "reveries,gemv,gemm"));
+    const int64_t cells = 32768, heads = 4, heads_kv = 2;
+    const float   scale = 0.02f;
+    std::mt19937 rng(5);
+    std::uniform_real_distribution<float> dist(0.0f, 1.0f);
+    const auto numbers = [&](int64_t n, float least) {
+        std::vector<float> res(n);
+        for (float & x : res) {
+            x = least + (1.0f - least)*dist(rng);
+        }
+        return res;
+    };
+    for (int64_t dim : { 64, 128, 256 }) {
+        const std::vector<float> k0 = numbers(dim*heads_kv*cells, -1.0f);
+        std::vector<float>       v0 = numbers(dim*heads_kv*cells, 0.0f);
+        const std::vector<float> q0 = numbers(dim*heads*2048, -1.0f);
+        for (ggml_type type : { GGML_TYPE_F16, GGML_TYPE_Q8_0 }) {
+            if (type == GGML_TYPE_Q8_0) { // sums beyond the largest F16
+                for (float & x : v0) {
+                    x *= 100.0f;
+                }
+            }
+            // as the cache has them
+            std::vector<uint8_t> kd(ggml_row_size(type, dim*heads_kv)*cells);
+            std::vector<uint8_t> vd(kd.size());
+            ggml_quantize_chunk(type, k0.data(), kd.data(), 0, cells, dim*heads_kv, nullptr);
+            ggml_quantize_chunk(type, v0.data(), vd.data(), 0, cells, dim*heads_kv, nullptr);
+            std::vector<float> k1(k0.size());
+            std::vector<float> v1(v0.size());
+            ggml_get_type_traits(type)->to_float(kd.data(), k1.data(), (int64_t) k1.size());
+            ggml_get_type_traits(type)->to_float(vd.data(), v1.data(), (int64_t) v1.size());
+            for (int64_t tokens : { 1, 16, 17, 2048 }) {
+                ggml_init_params ip = { 32*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+                ggml_context_ptr ctx(ggml_init(ip));
+                ggml_context * c = ctx.get();
+                ggml_tensor * q = ggml_new_tensor_3d(c, GGML_TYPE_F32, dim, heads, tokens);
+                ggml_tensor * k = ggml_new_tensor_3d(c, type, dim, heads_kv, cells);
+                ggml_tensor * v = ggml_new_tensor_3d(c, type, dim, heads_kv, cells);
+                ggml_tensor * m = ggml_new_tensor_2d(c, GGML_TYPE_F16, cells, tokens);
+                ggml_tensor * out = ggml_flash_attn_ext(c, ggml_permute(c, q, 0, 2, 1, 3), ggml_permute(c, k, 0, 2, 1, 3), ggml_permute(c, v, 0, 2, 1, 3), m, scale, 0.0f, 0.0f);
+                ggml_cgraph * gf = ggml_new_graph(c);
+                ggml_build_forward_expand(gf, out);
+                ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(c, backend.get()));
+                const std::string name = "sums over " + std::to_string(cells) + " cells, " + ggml_type_name(type) + ", heads of " + std::to_string(dim) + ", tokens " + std::to_string(tokens);
+                if (!buf) {
+                    check(false, name, "no memory");
+                    return;
+                }
+                ggml_backend_buffer_clear(buf.get(), 0);
+                ggml_backend_tensor_set(q, q0.data(), 0, ggml_nbytes(q));
+                ggml_backend_tensor_set(k, kd.data(), 0, kd.size());
+                ggml_backend_tensor_set(v, vd.data(), 0, vd.size());
+                check(ggml_backend_graph_compute(backend.get(), gf) == GGML_STATUS_SUCCESS, name, "does not run");
+                std::vector<float> got(ggml_nelements(out));
+                ggml_backend_tensor_get(out, got.data(), 0, ggml_nbytes(out));
+                double err = 0.0;
+                double all = 0.0;
+                for (int64_t token : { (int64_t) 0, tokens - 1 }) {
+                    for (int64_t head : { (int64_t) 0, heads - 1 }) {
+                        const float * x  = &q0[(token*heads + head)*dim];
+                        const int64_t at = head/(heads/heads_kv)*dim;
+                        std::vector<double> res(dim);
+                        double sum = 0.0;
+                        for (int64_t i = 0; i < cells; ++i) {
+                            const float * row = &k1[i*dim*heads_kv + at];
+                            float s = 0.0f;
+                            for (int64_t j = 0; j < dim; ++j) {
+                                s += x[j]*row[j];
+                            }
+                            const double w = std::exp((double) (s*scale));
+                            sum += w;
+                            for (int64_t j = 0; j < dim; ++j) {
+                                res[j] += w*v1[i*dim*heads_kv + at + j];
+                            }
+                        }
+                        for (int64_t j = 0; j < dim; ++j) {
+                            const double y = res[j]/sum;
+                            const double d = got[(token*heads + head)*dim + j] - y;
+                            err += d*d;
+                            all += y*y;
+                        }
+                    }
+                }
+                if (show) {
+                    printf("  %-72s NMSE %.1e\n", name.c_str(), err/all);
+                } else {
+                    check(err < 1e-7*all, name, "NMSE " + std::to_string(err/all*1e9) + "e-9");
+                }
+            }
         }
     }
 }
@@ -1098,15 +1237,23 @@ int main(int argc, char ** argv) {
             test_tokens(dev, true, 0, 1);
             continue;
         }
+        if (argc > 1 && strcmp(argv[1], "sums") == 0) {
+            test_sums(dev, true);
+            continue;
+        }
         test_options(dev, count, has_kernels(dev), part - 1, n_part);
         if (part == 1) {
             auto * has_replay = (has_kernels_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_replay");
             test_replay(dev, count, has_replay != nullptr && has_replay(dev));
             test_copies(dev, other_gpu(dev), count, has_replay != nullptr && has_replay(dev));
             test_order(dev);
+            test_gaps(dev);
         }
         if (has_kernels(dev)) {
             test_tokens(dev, false, part - 1, n_part);
+            if (part == n_part) {
+                test_sums(dev, false);
+            }
         }
     }
     if (n_dev == 0) {

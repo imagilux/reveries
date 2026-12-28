@@ -4,7 +4,7 @@
 
 - The experts stay in RAM, or partly on the SSD. The GPU caches the ones used most.
 - Missing experts are copied ahead, while the GPU is still computing.
-- The KV cache can stay in RAM too, if the model has sparse attention with an index, and partly on the SSD for chats that are longer than the RAM holds.
+- The KV cache can stay in RAM too, if the model has sparse attention with an index, and partly on the SSD for chats that are longer than the RAM holds. For other models, `hkv` keeps it in RAM and a smaller copy on the GPU.
 - At the start, the engine checks your GPU, RAM and model, and picks sizes that fit.
 
 Example: Mistral 5 Nano (53 GB) on an RX 9070 XT (16 GB) writes 74 tokens per second, 79 with its draft head, and 93 with a [FITQ file](#make-the-weights-smaller) as well. It has room for up to 262,144 tokens, depending on your free RAM. Plain llama.cpp writes 29 with default settings and room for 4,096 tokens, or 40 when tuned. The [numbers](#speed-and-accuracy) are below.
@@ -17,6 +17,7 @@ Example: Mistral 5 Nano (53 GB) on an RX 9070 XT (16 GB) writes 74 tokens per se
 - **KV indexed paging (like [MFlashKV](https://github.com/MiniMax-AI/MFlashKV) but generic):** the index stays on the GPU and only the KV entries that a token picks are loaded from RAM (`kv-paging`, `kv-pool`). It works for 10 of the 13 model types with such an index: tested with Mistral 5 Nano and Qwen4, and with tiny test models for DeepSeek V3.2, GLM 5, Kimi K3.1, Hy4, Mistral Large 4 and dots3.note.
 - **KV entries on the SSD** for chats longer than the RAM holds (`kv-ram`, `kv-dir`).
 - **Head-wise KV cache:** in models with full attention, each head keeps only what it needs of a chat: its keys and values in 8, 5 or 4 bits, or only its last tokens on the GPU and the older ones in RAM (`kv-heads=FILE`, `kv-heads-score`). The engine measures the need of each head while it reads a long prompt, FILE keeps the result. It's off by default, because the answers change a little.
+- **KV cache in RAM for models without an index (after [HorizonKV](https://github.com/ashhart/HKV) by Ash Hart):** the whole KV cache is in RAM with 8 bits, and the GPU has a copy with 5 bits for keys and 4 for values. While writing, each attention head searches in the copy and reads the tokens that matter most again from RAM (`hkv`, `hkv-recall`). Prompts are read with all 8 bits. Inkling 2 Mini keeps the answers of an 8-bit KV cache, with 41% less GPU memory for it, and writes 9% faster after 119,000 tokens. It needs an RDNA4 GPU and is off by default, because the answers change a little.
 - **One RAM limit** for the experts and the KV cache together (`ram-max`).
 - **Hardware discovery:** sizes are picked at the start from the GPU, its link, the RAM and the model, with fallbacks and warnings.
 - **A short trial** after loading keeps the fastest choices (`tune`, `lookup`).
@@ -27,7 +28,7 @@ Example: Mistral 5 Nano (53 GB) on an RX 9070 XT (16 GB) writes 74 tokens per se
 - **Small GPUs:** experts are copied one tensor at a time, so 8 GB cards fit.
 - **Large models on small GPUs:** the weights that every token needs can get 8, 6 or 5 bits while the model loads (`fixed-weights`). It's off by default, because the answers change a little.
 - **Half-bit steps for weights ([FITQ](https://github.com/Morrowmake/fitq)):** `llama-fitq` measures which weights a model is sensitive to and gives each matrix 0.5 to 6 bits. It writes a small second file, the model stays as it is. `fixed-weights=FILE` loads both. It's off by default, because the answers change a little.
-- **Kernels tuned for RDNA4:** decode, prompts, fused steps, and attention over a KV cache in 8, 5 or 4 bits (`gemv`, `gemm`, `fuse`). `gemm` also computes long prompts with BF16 and F16 weights. With BF16, AMD's matrix library [gives wrong numbers at times](https://github.com/ROCm/rocm-libraries/issues/18474) on these GPUs.
+- **Kernels tuned for RDNA4:** decode, prompts, fused steps, and attention over a KV cache in 16, 8, 5 or 4 bits (`gemv`, `gemm`, `fuse`). The attention adds up in 32 bits (in prompts only if query heads share keys, as in most new models). llama.cpp uses 16 on these GPUs, which loses many small weights in long chats. `gemm` also computes long prompts with BF16 and F16 weights. With BF16, AMD's matrix library [gives wrong numbers at times](https://github.com/ROCm/rocm-libraries/issues/18474) on these GPUs.
 - **Recorded launches on RDNA4:** the GPU gets the kernels of a whole graph as one buffer of commands, instead of one by one, and copies experts without going through HIP (`replay`, needs PCIe atomics).
 - **A short list of candidates:** words that top-k or min-p would drop anyway never reach the sampler, so the next pass starts earlier (`short-list`).
 - **Vulkan, too:** weight streaming with copies ahead also works in a Vulkan build (`-DGGML_VULKAN=ON`). There, Mistral 5 Nano writes 38 tokens per second instead of 26 with plain llama.cpp. While writing, copies ahead need a model like this one, which selects its experts before the attention. KV paging and the tuned kernels need ROCm.

@@ -168,6 +168,31 @@ static const io_option io_options[] = {
         [](const common_params_io_engine & io) { return string_format("%g", (double) io.kv_heads_score); },
     },
     {
+        "hkv", "on|off",
+        "for models that read the whole chat in each step (no sparse attention): the KV cache is in RAM in 8 bits, and the GPU has a copy with keys in 5 and values in 4 bits. while writing, each head finds the tokens that matter with "
+        "the copy, and reads the most important ones again from RAM. prompts are read with 8 bits. long chats take less GPU memory and time, but the answers change a little (default: off)",
+        [](common_params_io_engine & io, const std::string & v) {
+            const std::string l = lower(v);
+            io.hkv = l == "on";
+            return l == "on" || l == "off";
+        },
+        [](const common_params_io_engine & io) { return std::string(io.hkv ? "on" : "off"); },
+    },
+    {
+        "hkv-recall", "N",
+        "a token with more than 1/N of the attention of a head is read from RAM (default: 1024). a higher N reads more of them: closer answers, but slower",
+        [](common_params_io_engine & io, const std::string & v) {
+            char * end = nullptr;
+            const unsigned long n = std::strtoul(v.c_str(), &end, 10);
+            if (v.empty() || !std::isdigit((unsigned char) v[0]) || *end != '\0' || n < 1 || n > 1024) {
+                return false;
+            }
+            io.hkv_recall = (uint32_t) n;
+            return true;
+        },
+        [](const common_params_io_engine & io) { return std::to_string(io.hkv_recall); },
+    },
+    {
         "prefetch-token", "auto|on|off|copy",
         "while writing, the missing experts are copied while the GPU computes the attention. for models that choose their experts before it. "
         "the GPU writes its choice to the RAM without ending its graph, copy: as before, with a copy between two graphs",
@@ -537,6 +562,8 @@ llama_io_engine_params common_io_engine_to_llama(const common_params_io_engine &
     res.kv_heads_score  = io.kv_heads_score;
     // the plan decides. Without one: the size given, or what is free
     res.kv_heads_ram    = io.kv_windows == 0 ? 0 : io.kv_windows > 0 ? INT64_MAX : io.ram_max > 0 ? io.ram_max : -1;
+    res.kv_recall       = io.hkv ? io.hkv_recall : 0;
+    res.kv_recall_ram   = res.kv_heads_ram;
     res.expert_ram      = (size_t) std::max<int64_t>(io.expert_ram, 0);
     res.expert_cached   = (size_t) std::max<int64_t>(io.expert_cached, 0);
     res.ram_max         = (size_t) std::max<int64_t>(io.ram_cap, 0);
@@ -826,7 +853,7 @@ struct io_planner {
     }
     void warn_heads(const common_io_need & n) {
         const int64_t left = std::max<int64_t>(heads_room(n), 0);
-        warn("kv-heads: all tokens of a chat stay on the GPU, because the older ones of some heads take up to " + size_str(n.ram_heads) + " of RAM: " +
+        warn((n.hkv ? "hkv is off, because its KV cache takes " : "kv-heads: all tokens of a chat stay on the GPU, because the older ones of some heads take up to ") + size_str(n.ram_heads) + " of RAM: " +
             (capped() ? cap_why(left, "them") : size_str(left) + " are left for them"));
     }
 
@@ -1652,7 +1679,8 @@ struct io_meter {
             }
         }
         need.expert_ram_min      = (int64_t) info.expert_ram_min;
-        need.ram_heads           = (int64_t) info.kv_heads_host;
+        need.ram_heads           = (int64_t) (info.kv_heads_host + info.kv_recall_host);
+        need.hkv                 = info.kv_recall > 0;
         need.why_kv_paging       = info.why_kv_paging;
         need.why_prefetch_token  = info.why_prefetch_token;
         need.why_prefetch_prompt = info.why_prefetch_prompt;
@@ -2689,16 +2717,38 @@ bool common_io_engine_retry_model(common_params & params) {
 
 bool common_io_engine_retry_context(common_params & params, llama_context_params & cparams) {
     auto & io = params.io_engine;
-    if (!io.reveries || !io.planned || !io.lowering || !io.idle.empty()) {
+    if (!io.reveries || !io.planned) {
+        return false;
+    }
+    if (!io.lowering || !io.idle.empty()) {
+        // no plan, or no experts
+        if (io.hkv) {
+            IO_WRN("%s", "hkv is off: the context could not be created with it");
+            io.hkv = false;
+            io.n_retry++;
+            cparams.io_engine = common_io_engine_to_llama(io);
+            return true;
+        }
+        if (io.n_retry > 0 && io.lowering && params.n_ctx == 0 && cparams.n_ctx > 8192) {
+            // chosen for a smaller KV cache
+            cparams.n_ctx /= 2;
+            IO_WRN("the context could not be created, trying again with --ctx-size %u", cparams.n_ctx);
+            return true;
+        }
         return false;
     }
     if (io.state && io.n_retry++ < 3) {
         // GPU memory is missing: plan again
         const auto & st = *io.state;
+        common_params again = st.params;
         IO_WRN("%s", "the context could not be created, its sizes are chosen again");
         common_io_wish wish = st.wish;
         wish.io.fixed_bits = io.fixed_bits; // the model has them by now
-        io_meter meter = { st.params, wish, {}, {}, 0 };
+        if (io.hkv && io.n_retry == 3) { // its rows need pinned memory
+            IO_WRN("%s", "hkv is off: the context could not be created with it");
+            io.hkv = wish.io.hkv = again.io_engine.hkv = false;
+        }
+        io_meter meter = { again, wish, {}, {}, 0 };
         common_io_sizes first;
         first.n_ctx       = 512;
         first.n_ubatch    = 512;
@@ -2706,7 +2756,7 @@ bool common_io_engine_retry_context(common_params & params, llama_context_params
         first.fixed_bits  = io.fixed_bits;
         common_io_need need;
         if (meter.measure(first, need)) {
-            common_io_pc pc = io_find_pc(st.params, meter, &need);
+            common_io_pc pc = io_find_pc(again, meter, &need);
             pc.ram      = st.pc.ram; // the experts are in there by now
             pc.drive    = st.pc.drive;
             pc.kv_drive = io.n_retry == 1 ? st.pc.kv_drive : -1; // it can be the file
@@ -2789,6 +2839,17 @@ void common_io_engine_report(const common_params & params, const llama_context *
                 info.kv_heads_left, info.kv_heads_first, io.kv_heads.c_str());
         }
     };
+    auto hkv = [&]() {
+        if (!io.hkv) {
+            return;
+        }
+        if (info.kv_recall > 0) {
+            IO_WRN("  %-16s the KV cache is in RAM in 8 bits (%s), and on the GPU in 5 and 4 bits (%s). while writing, tokens with more than 1/%u of the attention of a head are read from RAM. The answers change a little", "hkv",
+                size_str((int64_t) info.kv_recall_host).c_str(), size_str((int64_t) info.kv_recall_device).c_str(), info.kv_recall);
+        } else {
+            IO_WRN("  %-16s off: %s", "hkv", info.why_kv_recall.c_str());
+        }
+    };
     const auto fixed_weights = [&]() {
         if (info.fixed_tensors > 0) {
             IO_WRN("  %-16s %s, %d matrices that every token needs take %s instead of %s%s: the answers change a little", "fixed-weights",
@@ -2803,6 +2864,7 @@ void common_io_engine_report(const common_params & params, const llama_context *
         if (info.fixed_tensors > 0) {
             fixed_weights();
         }
+        hkv();
         kv_heads();
         IO_INF("  %-16s %s", "gemv", gemv.c_str());
         IO_INF("  %-16s %s", "gemm", gemm.c_str());
@@ -2885,6 +2947,7 @@ void common_io_engine_report(const common_params & params, const llama_context *
     line("prefetch-prompt", info.prefetch_prompt, string_format("%s at a time, batches of %u tokens", io.one_tensor ? "one expert tensor" : io.two_layers ? "two layers" : "one layer", llama_n_ubatch(ctx)), io.why_prefetch_prompt, info.why_prefetch_prompt, io.must_prefetch_prompt);
     const std::string kv_file = info.kv_slots > 0 ? string_format(", %u of %u entries per layer, the others in a file in %s", info.kv_slots, info.kv_rows, info.kv_dir.c_str()) : "";
     line("kv-paging",       info.kv_paging, string_format("room for %u tokens, %s of it in RAM%s", llama_n_ctx(ctx), size_str(kv_ram).c_str(), kv_file.c_str()), io.why_kv_paging, info.why_kv_paging, io.must_kv_paging);
+    hkv();
     kv_heads();
     IO_INF("  %-16s %s%s", "lookup", info.lookup_device ? "gpu" : "cpu", io.lookup_both && io.tune && params.warmup ? ", the trial after loading also tries the other" : "");
     IO_INF("  %-16s %s", "gemv", gemv.c_str());

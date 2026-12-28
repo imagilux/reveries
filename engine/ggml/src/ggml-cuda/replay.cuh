@@ -11,7 +11,8 @@ struct ggml_cuda_graph_instance;
 // can this GPU do it?
 bool ggml_cuda_replay_supported(int device);
 
-// copies in GPU memory: as a kernel if graphs are replayed
+// copies in GPU memory: as a kernel if graphs are replayed, and
+// on AMD if there are gaps between the rows
 void ggml_cuda_replay_copy(ggml_backend_cuda_context & ctx, void * dst, const void * src, size_t size);
 void ggml_cuda_replay_copy(ggml_backend_cuda_context & ctx, void * dst, size_t dst_pitch, const void * src, size_t src_pitch, size_t width, size_t height);
 

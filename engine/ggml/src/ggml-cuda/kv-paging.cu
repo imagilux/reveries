@@ -893,8 +893,9 @@ static int64_t kv_load_n_first(const ggml_tensor * op) {
 bool ggml_cuda_kv_load_supported(const ggml_tensor * op) {
     const ggml_tensor * picks = op->src[1];
     const kv_rows       rows  = kv_rows_init(op);
-    return op->type == GGML_TYPE_F16 && ggml_is_contiguous(op) && op->ne[2] <= 2 && op->ne[3] == 1 &&
-        rows.row_size == (int64_t) ggml_row_size(op->type, op->ne[0]) && rows.row_size % 16 == 0 &&
+    return (op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_Q8_0) && ggml_is_contiguous(op) && op->ne[2] <= 2 && op->ne[3] == 1 &&
+        rows.row_size == (int64_t) ggml_row_size(op->type, op->ne[0]) &&
+        (rows.row_size % 16 == 0 || (picks == nullptr && rows.map == nullptr)) && // the kernels copy 16 bytes at a time
         (picks == nullptr ? kv_load_n_first(op) <= op->ne[1] :
             picks->type == GGML_TYPE_I32 && ggml_is_contiguous(picks) && ggml_nelements(picks) == op->ne[1]) &&
         kv_rows_mapped(rows);
