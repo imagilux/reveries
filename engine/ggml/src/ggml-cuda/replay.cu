@@ -385,6 +385,23 @@ static void replay_signal_wait(hsa_signal_t signal) {
     while (signal.handle != 0 && hsa_signal_wait_scacquire(signal, HSA_SIGNAL_CONDITION_LT, 1, UINT64_MAX, HSA_WAIT_STATE_ACTIVE) > 0) {}
 }
 
+// the CPU agent local to the GPU: its system RAM is what the CPU writes and
+// the command processor fetches; fall back to the first CPU agent
+static hsa_agent_t replay_cpu_agent(hsa_agent_t gpu) {
+    hsa_agent_t cpu {};
+    hsa_agent_get_info(gpu, (hsa_agent_info_t) HSA_AMD_AGENT_INFO_NEAREST_CPU, &cpu);
+    if (cpu.handle == 0) {
+        hsa_iterate_agents([](hsa_agent_t agent, void * data) {
+            hsa_device_type_t type;
+            hsa_agent_get_info(agent, HSA_AGENT_INFO_DEVICE, &type);
+            hsa_agent_t & cpu = *(hsa_agent_t *) data;
+            cpu = type == HSA_DEVICE_TYPE_CPU && cpu.handle == 0 ? agent : cpu;
+            return HSA_STATUS_SUCCESS;
+        }, &cpu);
+    }
+    return cpu;
+}
+
 void replay_point::reuse() {
     replay_signal_wait(signal);
     for (const auto & [queue, packet] : packets) {
@@ -467,32 +484,65 @@ bool ggml_cuda_replay::init(ggml_backend_cuda_context & ctx) {
     if (!mark(stream) || hsa_amd_queue_get_info(queue, HSA_AMD_QUEUE_INFO_AGENT, &gpu) != HSA_STATUS_SUCCESS) {
         return false;
     }
-    hsa_iterate_agents([](hsa_agent_t agent, void * data) {
-        hsa_device_type_t type;
-        hsa_agent_get_info(agent, HSA_AGENT_INFO_DEVICE, &type);
-        hsa_agent_t & cpu = *(hsa_agent_t *) data;
-        cpu = type == HSA_DEVICE_TYPE_CPU && cpu.handle == 0 ? agent : cpu;
-        return HSA_STATUS_SUCCESS;
-    }, &cpu);
-    hsa_amd_memory_pool_t vram {};
-    hsa_amd_agent_iterate_memory_pools(gpu, [](hsa_amd_memory_pool_t pool, void * data) {
-        hsa_amd_segment_t segment;
+    cpu = replay_cpu_agent(gpu);
+    if (cpu.handle == 0) {
+        GGML_LOG_WARN("%s: no CPU agent, replay is off\n", __func__);
+        return false;
+    }
+    // The command processor fetches this buffer like an instruction fetch:
+    // the memory must be mapped EXECUTABLE in the queue's context. Two
+    // allocations fail on gfx1200: the GPU's coarse VRAM pool is not
+    // CPU-writable there (ROCm PR #18778), so the CPU memcpy faults, and hip
+    // allocations (hipMallocManaged etc.) are CPU-writable but not
+    // executable-mapped, so the CP faults on the fetch. ROCR's own
+    // ExecutePM4 avoids both by allocating its IB from the CPU agent's
+    // kernarg pool with the executable flag (amd_gpu_agent.cpp,
+    // InitAllocators); do the same, trying the fine-grained pools kernarg
+    // first until one accepts the allocation.
+    std::vector<hsa_amd_memory_pool_t> pools;
+    hsa_amd_agent_iterate_memory_pools(cpu, [](hsa_amd_memory_pool_t pool, void * data) {
+        hsa_amd_segment_t segment {};
         uint32_t flags = 0;
-        hsa_amd_memory_pool_get_info(pool, HSA_AMD_MEMORY_POOL_INFO_SEGMENT, &segment);
+        if (hsa_amd_memory_pool_get_info(pool, HSA_AMD_MEMORY_POOL_INFO_SEGMENT, &segment) != HSA_STATUS_SUCCESS) {
+            return HSA_STATUS_SUCCESS; // unknown segment: skip the pool
+        }
         if (segment == HSA_AMD_SEGMENT_GLOBAL) {
             hsa_amd_memory_pool_get_info(pool, HSA_AMD_MEMORY_POOL_INFO_GLOBAL_FLAGS, &flags);
         }
-        hsa_amd_memory_pool_t & vram = *(hsa_amd_memory_pool_t *) data;
-        vram = (flags & HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_COARSE_GRAINED) && vram.handle == 0 ? pool : vram;
+        if (segment == HSA_AMD_SEGMENT_GLOBAL && (flags & HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_FINE_GRAINED)) {
+            ((std::vector<hsa_amd_memory_pool_t> *) data)->push_back(pool);
+        }
         return HSA_STATUS_SUCCESS;
-    }, &vram);
-    if (cpu.handle == 0 || vram.handle == 0 ||
-        hsa_amd_memory_pool_allocate(vram, MEMORY, HSA_AMD_MEMORY_POOL_EXECUTABLE_FLAG, (void **) &memory) != HSA_STATUS_SUCCESS) {
+    }, &pools);
+    std::stable_partition(pools.begin(), pools.end(), [](hsa_amd_memory_pool_t pool) {
+        uint32_t flags = 0;
+        hsa_amd_memory_pool_get_info(pool, HSA_AMD_MEMORY_POOL_INFO_GLOBAL_FLAGS, &flags);
+        return (flags & HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_KERNARG_INIT) != 0;
+    });
+    for (hsa_amd_memory_pool_t pool : pools) {
+        if (hsa_amd_memory_pool_allocate(pool, MEMORY, HSA_AMD_MEMORY_POOL_EXECUTABLE_FLAG, (void **) &memory) == HSA_STATUS_SUCCESS) {
+            break;
+        }
+        memory = nullptr;
+    }
+    if (memory == nullptr) {
+        GGML_LOG_WARN("%s: no CPU fine-grained pool accepted a %zu MiB executable allocation, replay is off\n",
+            __func__, MEMORY >> 20);
         return false;
     }
     const hsa_agent_t both[2] = { gpu, cpu };
     if (hsa_amd_agents_allow_access(2, both, nullptr, memory) != HSA_STATUS_SUCCESS) {
-        return false; // the CPU cannot write to the GPU's memory
+        GGML_LOG_WARN("%s: the GPU cannot reach the command buffer, replay is off\n", __func__);
+        return false; // allow_access maps the CPU's memory into the GPU VM
+    }
+    // jump() and translate() use the buffer as both a host pointer and a GPU
+    // address; pin that assumption for this pool
+    hsa_amd_pointer_info_t info {};
+    info.size = sizeof(info);
+    if (hsa_amd_pointer_info(memory, &info, nullptr, nullptr, nullptr) != HSA_STATUS_SUCCESS ||
+        info.hostBaseAddress != info.agentBaseAddress) {
+        GGML_LOG_WARN("%s: command buffer host and GPU addresses differ, replay is off\n", __func__);
+        return false;
     }
     hsa_agent_get_info(gpu, (hsa_agent_info_t) HSA_AMD_AGENT_INFO_HDP_FLUSH, &hdp);
     if (!replay_signal(gate) || !replay_signal(running)) {
@@ -920,13 +970,11 @@ bool ggml_cuda_replay::init_copies() {
         return false;
     }
     gpu = info.agentOwner;
-    hsa_iterate_agents([](hsa_agent_t agent, void * data) {
-        hsa_device_type_t type;
-        hsa_agent_get_info(agent, HSA_AGENT_INFO_DEVICE, &type);
-        hsa_agent_t & cpu = *(hsa_agent_t *) data;
-        cpu = type == HSA_DEVICE_TYPE_CPU && cpu.handle == 0 ? agent : cpu;
-        return HSA_STATUS_SUCCESS;
-    }, &cpu);
+    cpu = replay_cpu_agent(gpu);
+    if (cpu.handle == 0) {
+        GGML_LOG_WARN("%s: no CPU agent, copies are off\n", __func__);
+        return false;
+    }
     uint32_t n_engines = 0;
     hsa_agent_get_info(gpu, (hsa_agent_info_t) HSA_AMD_AGENT_INFO_NUM_SDMA_ENG, &n_engines);
     for (uint32_t i = 0; i < std::min(n_engines, 2u); ++i) {
