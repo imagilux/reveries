@@ -1,7 +1,7 @@
 diff -ruN base/ggml/include/ggml.h patched/ggml/include/ggml.h
---- base/ggml/include/ggml.h	2026-12-18 04:12:44.000000000 +0200
-+++ patched/ggml/include/ggml.h	2026-12-27 13:04:21.600086691 +0200
-@@ -2485,16 +2485,16 @@
+--- base/ggml/include/ggml.h	2026-12-28 15:41:24.727307886 +0200
++++ patched/ggml/include/ggml.h	2026-12-28 15:41:43.473677620 +0200
+@@ -2501,16 +2501,16 @@
      // TODO: add ggml_gated_delta_net_set_bcast() to be able to configure Q, K broadcast type: tiled vs interleaved [TAG_GGML_GDN_BCAST]
      // ref: https://github.com/ggml-org/llama.cpp/pull/19468#discussion_r2786394306
      //
@@ -22,7 +22,7 @@ diff -ruN base/ggml/include/ggml.h patched/ggml/include/ggml.h
      //
      // replay (optional, set all of pend_k, pend_v, pend_gb and n_rep, or none): first runs the pending tokens of the
      // previous ubatch, so that a rollback only drops pending tokens instead of restoring a snapshot
-@@ -2518,6 +2518,16 @@
+@@ -2534,6 +2534,16 @@
              struct ggml_tensor  * n_rep,
              bool                  keep);
  
@@ -40,12 +40,12 @@ diff -ruN base/ggml/include/ggml.h patched/ggml/include/ggml.h
      // slot s = state s tokens back). when n_tokens < K only slots 0..n_tokens-1 are written. when n_tokens > K only
      // slot 0 is guaranteed; backends may leave slots 1..K-1 unwritten.
 diff -ruN base/ggml/src/ggml-backend.cpp patched/ggml/src/ggml-backend.cpp
---- base/ggml/src/ggml-backend.cpp	2026-12-27 13:04:21.557460085 +0200
-+++ patched/ggml/src/ggml-backend.cpp	2026-12-27 13:04:46.550044554 +0200
-@@ -1046,7 +1046,25 @@
- 
- bool ggml_backend_dev_supports_op(ggml_backend_dev_t device, const struct ggml_tensor * op) {
-     GGML_ASSERT(device);
+--- base/ggml/src/ggml-backend.cpp	2026-12-28 15:41:24.727716585 +0200
++++ patched/ggml/src/ggml-backend.cpp	2026-12-28 15:42:22.809495549 +0200
+@@ -1051,7 +1051,25 @@
+             !(device->reg && ggml_backend_reg_get_proc_address(device->reg, "ggml_backend_fitq"))) {
+         return false;
+     }
 -    return device->iface.supports_op(device, op);
 +    if (!device->iface.supports_op(device, op)) {
 +        return false;
@@ -71,7 +71,7 @@ diff -ruN base/ggml/src/ggml-backend.cpp patched/ggml/src/ggml-backend.cpp
  bool ggml_backend_dev_supports_buft(ggml_backend_dev_t device, ggml_backend_buffer_type_t buft) {
 diff -ruN base/ggml/src/ggml-backend-meta.cpp patched/ggml/src/ggml-backend-meta.cpp
 --- base/ggml/src/ggml-backend-meta.cpp	2026-12-18 04:12:44.000000000 +0200
-+++ patched/ggml/src/ggml-backend-meta.cpp	2026-12-27 13:04:21.600284673 +0200
++++ patched/ggml/src/ggml-backend-meta.cpp	2026-12-28 15:41:43.474750206 +0200
 @@ -909,7 +909,7 @@
          GGML_ASSERT(src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_1);
          GGML_ASSERT(src_ss[3].axis == GGML_BACKEND_SPLIT_AXIS_1);
@@ -82,9 +82,9 @@ diff -ruN base/ggml/src/ggml-backend-meta.cpp patched/ggml/src/ggml-backend-meta
          GGML_ASSERT(src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_2 || src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_1 || src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_0);
          return {GGML_BACKEND_SPLIT_AXIS_0, {0}, {1}, 1};
 diff -ruN base/ggml/src/ggml.c patched/ggml/src/ggml.c
---- base/ggml/src/ggml.c	2026-12-18 04:12:44.000000000 +0200
-+++ patched/ggml/src/ggml.c	2026-12-27 13:04:21.603527771 +0200
-@@ -6596,22 +6596,25 @@
+--- base/ggml/src/ggml.c	2026-12-28 15:41:24.739611571 +0200
++++ patched/ggml/src/ggml.c	2026-12-28 15:41:43.475537506 +0200
+@@ -6687,22 +6687,25 @@
      GGML_ASSERT(beta->type == GGML_TYPE_F32);
      GGML_ASSERT(state->type == GGML_TYPE_F32);
  
@@ -115,7 +115,7 @@ diff -ruN base/ggml/src/ggml.c patched/ggml/src/ggml.c
      const int64_t ne[4] = { S_v * H, n_tokens * n_seqs + state_rows, 1, 1 };
      struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
  
-@@ -6668,6 +6671,19 @@
+@@ -6759,6 +6762,19 @@
      return ggml_gated_delta_net_impl(ctx, q, k, v, g, beta, state, pend_k, pend_v, pend_gb, n_rep, 1, keep);
  }
  
@@ -136,9 +136,9 @@ diff -ruN base/ggml/src/ggml.c patched/ggml/src/ggml.c
          struct ggml_context * ctx,
          struct ggml_tensor  * q,
 diff -ruN base/ggml/src/ggml-cpu/ggml-cpu.c patched/ggml/src/ggml-cpu/ggml-cpu.c
---- base/ggml/src/ggml-cpu/ggml-cpu.c	2026-12-18 04:12:44.000000000 +0200
-+++ patched/ggml/src/ggml-cpu/ggml-cpu.c	2026-12-27 13:04:21.600730800 +0200
-@@ -3226,10 +3226,11 @@
+--- base/ggml/src/ggml-cpu/ggml-cpu.c	2026-12-28 15:41:24.728257433 +0200
++++ patched/ggml/src/ggml-cpu/ggml-cpu.c	2026-12-28 15:41:43.476358159 +0200
+@@ -3328,10 +3328,11 @@
                      } break;
                  case GGML_OP_GATED_DELTA_NET:
                      {
@@ -152,9 +152,9 @@ diff -ruN base/ggml/src/ggml-cpu/ggml-cpu.c patched/ggml/src/ggml-cpu/ggml-cpu.c
                      } break;
                  case GGML_OP_COUNT:
 diff -ruN base/ggml/src/ggml-cpu/ops.cpp patched/ggml/src/ggml-cpu/ops.cpp
---- base/ggml/src/ggml-cpu/ops.cpp	2026-12-18 04:12:44.000000000 +0200
-+++ patched/ggml/src/ggml-cpu/ops.cpp	2026-12-27 13:04:21.601224961 +0200
-@@ -11308,6 +11308,7 @@
+--- base/ggml/src/ggml-cpu/ops.cpp	2026-12-28 15:41:24.729257437 +0200
++++ patched/ggml/src/ggml-cpu/ops.cpp	2026-12-28 15:41:43.477112106 +0200
+@@ -11309,6 +11309,7 @@
      ggml_tensor * src_beta  = dst->src[4];
      ggml_tensor * src_state = dst->src[5];
  
@@ -162,7 +162,7 @@ diff -ruN base/ggml/src/ggml-cpu/ops.cpp patched/ggml/src/ggml-cpu/ops.cpp
      const int64_t S_v      = src_v->ne[0];
      const int64_t H        = src_v->ne[1];
      const int64_t n_tokens = src_v->ne[2];
-@@ -11320,7 +11321,7 @@
+@@ -11321,7 +11322,7 @@
      GGML_ASSERT(ggml_is_contiguous(src_beta));
      GGML_ASSERT(ggml_is_contiguous(src_state));
  
@@ -171,7 +171,7 @@ diff -ruN base/ggml/src/ggml-cpu/ops.cpp patched/ggml/src/ggml-cpu/ops.cpp
      GGML_ASSERT(src_beta->ne[0] == 1);
  
      GGML_TENSOR_LOCALS(int64_t, neq, src_q, ne);
-@@ -11333,9 +11334,9 @@
+@@ -11334,9 +11335,9 @@
      GGML_TENSOR_LOCALS(size_t,  nbg, src_g, nb);
      GGML_TENSOR_LOCALS(size_t,  nbb, src_beta, nb);
  
@@ -183,7 +183,7 @@ diff -ruN base/ggml/src/ggml-cpu/ops.cpp patched/ggml/src/ggml-cpu/ops.cpp
      const int64_t K = ggml_get_op_params_i32(dst, 0);
      GGML_ASSERT(K >= 1);
      // per-seq stride in floats (seq s starts at state + s * seq_stride)
-@@ -11352,19 +11353,20 @@
+@@ -11353,19 +11354,20 @@
      // q, k and v rows that are not F32 are converted to F32 rows in the work buffer
      constexpr bool convert_qkv = !std::is_same_v<T, float>;
  
@@ -209,7 +209,7 @@ diff -ruN base/ggml/src/ggml-cpu/ops.cpp patched/ggml/src/ggml-cpu/ops.cpp
      float * attn_out_base  = (float *)dst->data;
      float * state_out_base = (float *)dst->data + attn_score_elems;
  
-@@ -11378,7 +11380,7 @@
+@@ -11379,7 +11381,7 @@
      const int64_t rq3 = nev3 / neq3;
      const int64_t rk3 = nev3 / nek3;
  
@@ -218,7 +218,7 @@ diff -ruN base/ggml/src/ggml-cpu/ops.cpp patched/ggml/src/ggml-cpu/ops.cpp
  
      for (int64_t ir = ir0; ir < ir1; ++ir) {
          const int64_t iv1 = ir % H; // head_index
-@@ -11394,12 +11396,12 @@
+@@ -11395,12 +11397,12 @@
          // For K>1, work in scratch and copy out per-token when the slot is in range.
          float * s_out = (K > 1 || keep)
              ? state_work
@@ -235,7 +235,7 @@ diff -ruN base/ggml/src/ggml-cpu/ops.cpp patched/ggml/src/ggml-cpu/ops.cpp
  
          if (src_pk) {
              const int64_t n_r = ((const int32_t *) src_n_rep->data)[iv3];
-@@ -11416,30 +11418,30 @@
+@@ -11417,30 +11419,30 @@
                  const float beta_val = *(const float *) (pgb + (n_pend + t)*src_pgb->nb[2]);
  
                  if (kda) {
@@ -272,7 +272,7 @@ diff -ruN base/ggml/src/ggml-cpu/ops.cpp patched/ggml/src/ggml-cpu/ops.cpp
              }
          }
  
-@@ -11455,14 +11457,16 @@
+@@ -11456,14 +11458,16 @@
              const float * k_d;
              const float * v_d;
              if constexpr (convert_qkv) {
@@ -294,7 +294,7 @@ diff -ruN base/ggml/src/ggml-cpu/ops.cpp patched/ggml/src/ggml-cpu/ops.cpp
              } else {
                  q_d = q_t;
                  k_d = k_t;
-@@ -11472,38 +11476,38 @@
+@@ -11473,38 +11477,38 @@
              const float beta_val = *(const float *)((const char *)src_beta->data + iv3 * nbb3 + t * nbb2 + iv1 * nbb1);
              const float * g_d    =  (const float *)((const char *)src_g->data    + iv3 * nbg3 + t * nbg2 + iv1 * nbg1);
  
@@ -340,7 +340,7 @@ diff -ruN base/ggml/src/ggml-cpu/ops.cpp patched/ggml/src/ggml-cpu/ops.cpp
                  attn_data[j] = sum * scale;
              }
  
-@@ -11513,8 +11517,8 @@
+@@ -11514,8 +11518,8 @@
                  const int64_t target_slot = n_tokens - 1 - t;
                  if (target_slot >= 0 && target_slot < K) {
                      float * curr_state_o = state_out_base + target_slot * state_size_per_snap +
@@ -353,7 +353,7 @@ diff -ruN base/ggml/src/ggml-cpu/ops.cpp patched/ggml/src/ggml-cpu/ops.cpp
          }
 diff -ruN base/ggml/src/ggml-cpu/spacemit/ime.cpp patched/ggml/src/ggml-cpu/spacemit/ime.cpp
 --- base/ggml/src/ggml-cpu/spacemit/ime.cpp	2026-12-18 04:12:44.000000000 +0200
-+++ patched/ggml/src/ggml-cpu/spacemit/ime.cpp	2026-12-27 13:04:21.601639766 +0200
++++ patched/ggml/src/ggml-cpu/spacemit/ime.cpp	2026-12-28 15:41:43.478167579 +0200
 @@ -1157,7 +1157,7 @@
                  return true;
              case GGML_OP_GATED_DELTA_NET:
@@ -364,8 +364,8 @@ diff -ruN base/ggml/src/ggml-cpu/spacemit/ime.cpp patched/ggml/src/ggml-cpu/spac
                  }
                  switch (op->src[0]->type) {
 diff -ruN base/ggml/src/ggml-cuda/fusion.cu patched/ggml/src/ggml-cuda/fusion.cu
---- base/ggml/src/ggml-cuda/fusion.cu	2026-12-27 13:04:21.558224877 +0200
-+++ patched/ggml/src/ggml-cuda/fusion.cu	2026-12-27 13:04:21.601804646 +0200
+--- base/ggml/src/ggml-cuda/fusion.cu	2026-12-28 15:41:24.730494977 +0200
++++ patched/ggml/src/ggml-cuda/fusion.cu	2026-12-28 15:41:43.478468425 +0200
 @@ -458,11 +458,12 @@
      }
  
@@ -382,7 +382,7 @@ diff -ruN base/ggml/src/ggml-cuda/fusion.cu patched/ggml/src/ggml-cuda/fusion.cu
  
 diff -ruN base/ggml/src/ggml-cuda/gated_delta_net.cu patched/ggml/src/ggml-cuda/gated_delta_net.cu
 --- base/ggml/src/ggml-cuda/gated_delta_net.cu	2026-12-18 04:12:44.000000000 +0200
-+++ patched/ggml/src/ggml-cuda/gated_delta_net.cu	2026-12-27 13:06:16.718046767 +0200
++++ patched/ggml/src/ggml-cuda/gated_delta_net.cu	2026-12-28 15:41:43.478849631 +0200
 @@ -10,9 +10,16 @@
  
  constexpr int gdn_cols_per_warp = 4;
@@ -1036,9 +1036,9 @@ diff -ruN base/ggml/src/ggml-cuda/gated_delta_net.cu patched/ggml/src/ggml-cuda/
              return;
          }
 diff -ruN base/ggml/src/ggml-cuda/ggml-cuda.cu patched/ggml/src/ggml-cuda/ggml-cuda.cu
---- base/ggml/src/ggml-cuda/ggml-cuda.cu	2026-12-27 13:04:21.558546425 +0200
-+++ patched/ggml/src/ggml-cuda/ggml-cuda.cu	2026-12-27 13:04:21.602251946 +0200
-@@ -4129,7 +4129,10 @@
+--- base/ggml/src/ggml-cuda/ggml-cuda.cu	2026-12-28 15:41:24.731257445 +0200
++++ patched/ggml/src/ggml-cuda/ggml-cuda.cu	2026-12-28 15:41:43.479236558 +0200
+@@ -4130,7 +4130,10 @@
              }
              return true;
          case GGML_OP_GATED_DELTA_NET:
@@ -1052,7 +1052,7 @@ diff -ruN base/ggml/src/ggml-cuda/ggml-cuda.cu patched/ggml/src/ggml-cuda/ggml-c
                  op->src[2]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
 diff -ruN base/ggml/src/ggml-metal/ggml-metal-device.cpp patched/ggml/src/ggml-metal/ggml-metal-device.cpp
 --- base/ggml/src/ggml-metal/ggml-metal-device.cpp	2026-12-18 04:12:44.000000000 +0200
-+++ patched/ggml/src/ggml-metal/ggml-metal-device.cpp	2026-12-27 13:07:02.171712716 +0200
++++ patched/ggml/src/ggml-metal/ggml-metal-device.cpp	2026-12-28 15:41:43.479759561 +0200
 @@ -765,19 +765,33 @@
      const int ne20 = op->src[2]->ne[0]; // S_v
      const int ne21 = op->src[2]->ne[1]; // H
@@ -1111,7 +1111,7 @@ diff -ruN base/ggml/src/ggml-metal/ggml-metal-device.cpp patched/ggml/src/ggml-m
  }
 diff -ruN base/ggml/src/ggml-metal/ggml-metal-device.m patched/ggml/src/ggml-metal/ggml-metal-device.m
 --- base/ggml/src/ggml-metal/ggml-metal-device.m	2026-12-18 04:12:44.000000000 +0200
-+++ patched/ggml/src/ggml-metal/ggml-metal-device.m	2026-12-27 13:04:21.602688716 +0200
++++ patched/ggml/src/ggml-metal/ggml-metal-device.m	2026-12-28 15:41:43.480110230 +0200
 @@ -2031,8 +2031,12 @@
          case GGML_OP_RWKV_WKV6:
          case GGML_OP_RWKV_WKV7:
@@ -1129,7 +1129,7 @@ diff -ruN base/ggml/src/ggml-metal/ggml-metal-device.m patched/ggml/src/ggml-met
          case GGML_OP_MUL_MAT:
 diff -ruN base/ggml/src/ggml-metal/ggml-metal-fusion.cpp patched/ggml/src/ggml-metal/ggml-metal-fusion.cpp
 --- base/ggml/src/ggml-metal/ggml-metal-fusion.cpp	2026-12-18 04:12:44.000000000 +0200
-+++ patched/ggml/src/ggml-metal/ggml-metal-fusion.cpp	2026-12-27 13:04:21.602834860 +0200
++++ patched/ggml/src/ggml-metal/ggml-metal-fusion.cpp	2026-12-28 15:41:43.480433828 +0200
 @@ -268,7 +268,7 @@
      const int64_t K        = ggml_get_op_params_i32(gdn, 0);
      const size_t  tail_off = ggml_row_size(GGML_TYPE_F32, S_v * H * n_tokens * n_seqs);
@@ -1141,7 +1141,7 @@ diff -ruN base/ggml/src/ggml-metal/ggml-metal-fusion.cpp patched/ggml/src/ggml-m
      const ggml_tensor * src = cpy->src[0]; // gdn snapshot tail view
 diff -ruN base/ggml/src/ggml-metal/ggml-metal-ops.cpp patched/ggml/src/ggml-metal/ggml-metal-ops.cpp
 --- base/ggml/src/ggml-metal/ggml-metal-ops.cpp	2026-12-18 04:12:44.000000000 +0200
-+++ patched/ggml/src/ggml-metal/ggml-metal-ops.cpp	2026-12-27 13:04:21.603036198 +0200
++++ patched/ggml/src/ggml-metal/ggml-metal-ops.cpp	2026-12-28 15:41:43.480752417 +0200
 @@ -2200,8 +2200,9 @@
      ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(rep ? rep : op->src[0]), ida++); // n_rep
  
@@ -1155,7 +1155,7 @@ diff -ruN base/ggml/src/ggml-metal/ggml-metal-ops.cpp patched/ggml/src/ggml-meta
  }
 diff -ruN base/ggml/src/ggml-metal/kernels/gated_delta_net.metal patched/ggml/src/ggml-metal/kernels/gated_delta_net.metal
 --- base/ggml/src/ggml-metal/kernels/gated_delta_net.metal	2026-12-18 04:12:44.000000000 +0200
-+++ patched/ggml/src/ggml-metal/kernels/gated_delta_net.metal	2026-12-27 13:17:01.343276946 +0200
++++ patched/ggml/src/ggml-metal/kernels/gated_delta_net.metal	2026-12-28 15:41:43.481301630 +0200
 @@ -5,6 +5,10 @@
  constant short FC_gated_delta_net_K    [[function_constant(FC_GATED_DELTA_NET + 2)]];
  constant bool  FC_gated_delta_net_rep  [[function_constant(FC_GATED_DELTA_NET + 3)]];
@@ -1489,7 +1489,7 @@ diff -ruN base/ggml/src/ggml-metal/kernels/gated_delta_net.metal patched/ggml/sr
  // no performance improvement, so keep the above version for now
 diff -ruN base/src/llama-hparams.cpp patched/src/llama-hparams.cpp
 --- base/src/llama-hparams.cpp	2026-12-18 04:12:44.000000000 +0200
-+++ patched/src/llama-hparams.cpp	2026-12-27 13:04:21.603806655 +0200
++++ patched/src/llama-hparams.cpp	2026-12-28 15:41:43.481532684 +0200
 @@ -273,10 +273,6 @@
          return n_embd_head_la * n_embd_head_la * n_head();  // 128 * 128 * 64 = 1048576
      }
@@ -1502,8 +1502,8 @@ diff -ruN base/src/llama-hparams.cpp patched/src/llama-hparams.cpp
      return ssm_d_state * ssm_d_inner;
  }
 diff -ruN base/src/llama-memory-recurrent.cpp patched/src/llama-memory-recurrent.cpp
---- base/src/llama-memory-recurrent.cpp	2026-12-27 13:04:21.564726527 +0200
-+++ patched/src/llama-memory-recurrent.cpp	2026-12-27 13:04:21.603872298 +0200
+--- base/src/llama-memory-recurrent.cpp	2026-12-28 15:41:24.744052999 +0200
++++ patched/src/llama-memory-recurrent.cpp	2026-12-28 15:41:43.481686293 +0200
 @@ -125,7 +125,7 @@
              const int64_t n_k  = kda ? (int64_t) hparams.n_embd_head_kda*hparams.n_head() : (int64_t) hparams.ssm_d_state*hparams.ssm_n_group;
              // nemochonk runs several gdn steps per token
@@ -1514,8 +1514,8 @@ diff -ruN base/src/llama-memory-recurrent.cpp patched/src/llama-memory-recurrent
              const int64_t n_ps = n_pend*std::max<int64_t>(1, n_hh);
              ggml_tensor * spk  = ggml_new_tensor_2d(ctx, type_s, n_k*n_ps, mem_size);
 diff -ruN base/src/models/delta-net-base.cpp patched/src/models/delta-net-base.cpp
---- base/src/models/delta-net-base.cpp	2026-12-27 13:04:21.566083454 +0200
-+++ patched/src/models/delta-net-base.cpp	2026-12-27 13:04:21.603968438 +0200
+--- base/src/models/delta-net-base.cpp	2026-12-28 15:41:24.747152885 +0200
++++ patched/src/models/delta-net-base.cpp	2026-12-28 15:41:43.481915523 +0200
 @@ -11,7 +11,8 @@
          ggml_tensor * v,
          ggml_tensor * g,
@@ -1618,8 +1618,8 @@ diff -ruN base/src/models/delta-net-base.cpp patched/src/models/delta-net-base.c
      ggml_tensor * new_state = attn_out.second;
      cb(output, "attn_output", il);
 diff -ruN base/src/models/models.h patched/src/models/models.h
---- base/src/models/models.h	2026-12-27 13:04:21.566419325 +0200
-+++ patched/src/models/models.h	2026-12-27 13:04:21.604087031 +0200
+--- base/src/models/models.h	2026-12-28 15:41:24.747665409 +0200
++++ patched/src/models/models.h	2026-12-28 15:41:43.482125017 +0200
 @@ -43,7 +43,8 @@
                  ggml_tensor * v,
                  ggml_tensor * g,
@@ -1661,8 +1661,8 @@ diff -ruN base/src/models/models.h patched/src/models/models.h
  
  struct llm_build_lfm_base : public llm_graph_context {
 diff -ruN base/src/models/nemochonk.cpp patched/src/models/nemochonk.cpp
---- base/src/models/nemochonk.cpp	2026-12-27 13:04:21.566560800 +0200
-+++ patched/src/models/nemochonk.cpp	2026-12-27 13:04:21.604234297 +0200
+--- base/src/models/nemochonk.cpp	2026-12-28 15:41:24.747900981 +0200
++++ patched/src/models/nemochonk.cpp	2026-12-28 15:41:43.482517044 +0200
 @@ -573,16 +573,15 @@
      q = ggml_pad_ext(ctx0, q, 0, 0, 0, 0, r - 1, 0, 0, 0);
      g = ggml_pad(ctx0, ggml_reshape_3d(ctx0, g, h, 1, n_tokens), 0, r - 1, 0, 0);
@@ -1685,8 +1685,8 @@ diff -ruN base/src/models/nemochonk.cpp patched/src/models/nemochonk.cpp
      out = ggml_cont_2d(ctx0, out, v*h, n_tokens);
      out = ggml_mul(ctx0, out, ggml_silu(ctx0, build_lora_mm(l.wg, x)));
 diff -ruN base/tests/test-backend-ops.cpp patched/tests/test-backend-ops.cpp
---- base/tests/test-backend-ops.cpp	2026-12-27 13:04:21.568224896 +0200
-+++ patched/tests/test-backend-ops.cpp	2026-12-27 13:04:21.605224969 +0200
+--- base/tests/test-backend-ops.cpp	2026-12-28 15:41:24.749257519 +0200
++++ patched/tests/test-backend-ops.cpp	2026-12-28 15:41:43.483417186 +0200
 @@ -6298,12 +6298,59 @@
      }
  };
@@ -2144,7 +2144,7 @@ diff -ruN base/tests/test-backend-ops.cpp patched/tests/test-backend-ops.cpp
  // Test cases for evaluation: should try to cover edge cases while using small input sizes to keep the runtime low
  static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      std::vector<std::unique_ptr<test_case>> test_cases;
-@@ -18130,6 +18283,59 @@
+@@ -18137,6 +18290,59 @@
      test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,   1, 1, false, 4));
      test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,  64, 1, false, 4));
  
@@ -2204,7 +2204,7 @@ diff -ruN base/tests/test-backend-ops.cpp patched/tests/test-backend-ops.cpp
  #if 0
      // these tests are disabled to save execution time, sbut they can be handy for debugging
      test_cases.emplace_back(new test_llama(2, true));
-@@ -18999,6 +19205,17 @@
+@@ -19006,6 +19212,17 @@
      test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,   4, 1, 3, false, 4, true));
      test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, 512, 1, 3, false, 4, false));
  
