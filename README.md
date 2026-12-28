@@ -7,7 +7,7 @@
 - The KV cache can stay in RAM too, if the model has sparse attention with an index, and partly on the SSD for chats that are longer than the RAM holds.
 - At the start, the engine checks your GPU, RAM and model, and picks sizes that fit.
 
-Example: Mistral 5 Nano (53 GB) on an RX 9070 XT (16 GB) writes 59 tokens per second, or 66 with its draft head. It has room for up to 262,144 tokens, depending on your free RAM. Plain llama.cpp writes 30 with default settings and room for 4,096 tokens, or 41 when tuned. The [numbers](#speed-and-accuracy) are below.
+Example: Mistral 5 Nano (53 GB) on an RX 9070 XT (16 GB) writes 74 tokens per second, 79 with its draft head, and 93 with a [FITQ file](#make-the-weights-smaller) as well. It has room for up to 262,144 tokens, depending on your free RAM. Plain llama.cpp writes 29 with default settings and room for 4,096 tokens, or 40 when tuned. The [numbers](#speed-and-accuracy) are below.
 
 ## Feature set
 
@@ -34,30 +34,46 @@ Example: Mistral 5 Nano (53 GB) on an RX 9070 XT (16 GB) writes 59 tokens per se
 
 ## Speed and accuracy
 
-Mistral 5 Nano on an RX 9070 XT (16 GB) with a Ryzen 7 7700X and 60 GB of RAM. Tokens per second, median of 5 fresh starts (slowest to fastest):
+Mistral 5 Nano on an RX 9070 XT (16 GB) with a Ryzen 7 7700X and 60 GB of RAM. Tokens per second, median of 3 fresh starts (slowest to fastest):
 
-| Setup | Writing, short chat | Writing, 64k chat | Writing, 200k chat | Reading, 64k | Reading, 200k | Seconds to the first word, 200k |
-| --- | --- | --- | --- | --- | --- | --- |
-| llama.cpp, default settings | 29.7 (29.3 to 30.1) | no room | no room | no room | no room | no room |
-| llama.cpp, tuned | 40.7 (40.0 to 41.3) | 38.3 (37.8 to 38.8) | 33.4 (32.9 to 34.0) | 1180 (1180 to 1185) | 808 (808 to 811) | 173.7 (173.0 to 173.7) |
-| reveries | 59.3 (59.0 to 59.6) | 57.6 (57.5 to 57.6) | 55.9 (55.6 to 56.1) | 2662 (2661 to 2666) | 2376 (2374 to 2379) | 59.2 (59.1 to 59.2) |
-| llama.cpp, tuned, draft head | 39.0 (37.8 to 40.4) | 35.0 (33.6 to 36.5) | 31.6 (30.9 to 32.2) | 932 (931 to 934) | 660 (659 to 661) | 209.4 (209.2 to 209.6) |
-| reveries, draft head | 66.2 (64.7 to 69.1) | 68.5 (66.0 to 71.5) | 67.3 (65.4 to 67.7) | 2364 (2363 to 2364) | 2091 (2090 to 2092) | 67.2 (67.2 to 67.3) |
+| Setup | Writing, short chat | Writing, 64k chat | Writing, 200k chat |
+| --- | --- | --- | --- |
+| llama.cpp, default settings | 29.0 (28.3 to 30.0) | no room | no room |
+| llama.cpp, tuned | 40.3 (38.7 to 41.2) | 38.4 (37.9 to 38.8) | 33.5 (33.0 to 34.0) |
+| reveries | 74.5 (74.0 to 74.7) | 71.3 (71.0 to 71.7) | 68.9 (68.5 to 69.3) |
+| reveries, FITQ | 91.2 (90.5 to 91.5) | 86.0 (85.2 to 86.8) | 82.2 (81.2 to 83.1) |
+| llama.cpp, tuned, draft head | 36.3 (33.6 to 38.3) | 35.1 (33.7 to 36.6) | 31.7 (30.6 to 32.3) |
+| reveries, draft head | 79.1 (77.5 to 80.8) | 80.9 (78.2 to 83.8) | 79.7 (78.9 to 80.2) |
+| reveries, FITQ, draft head | 92.9 (89.9 to 97.1) | 91.5 (88.1 to 97.7) | 91.3 (90.9 to 92.0) |
 
-The 200k chat begins with the 64k one, so its reading numbers are for 140,000 new tokens.
+Our card gets very hot under a continuous load, so each answer started below 55 °C, after the text was read (`--cool 55`). The 200k number of the tuned llama.cpp is from one start: our temperature guard ended the two others while they read. Five starts on 26 December gave 33.4 (32.9 to 34.0).
+
+Reading, measured on 26 December without rests, 5 starts:
+
+| Setup | Reading, 64k | Reading, 200k | Seconds to the first word, 200k |
+| --- | --- | --- | --- |
+| llama.cpp, tuned | 1180 (1180 to 1185) | 808 (808 to 811) | 173.7 (173.0 to 173.7) |
+| reveries | 2662 (2661 to 2666) | 2376 (2374 to 2379) | 59.2 (59.1 to 59.2) |
+| llama.cpp, tuned, draft head | 932 (931 to 934) | 660 (659 to 661) | 209.4 (209.2 to 209.6) |
+| reveries, draft head | 2364 (2363 to 2364) | 2091 (2090 to 2092) | 67.2 (67.2 to 67.3) |
+
+The 200k chat begins with the 64k one, so its numbers are for 140,000 new tokens.
 
 Accuracy against llama.cpp with its default settings (prompts / writing), and memory:
 
 | Setup | KL divergence | Same best word | Context | GPU memory | RAM | Drafts kept | Longest pause | Stopped by the driver |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| llama.cpp, default settings | the reference |  | 4,096 | 14.8 GiB | 1 GiB + 49 GiB file cache | - | 0.04 s | 0.0 s |
-| llama.cpp, tuned | 0.0000 / 0.0011 | 100.0% / 99.2% | 210,176 | 15.5 GiB | 4 GiB + 49 GiB file cache | - | 0.05 s | 0.0 s |
-| reveries | 0.0017 / 0.0020 | 99.1% / 99.0% | 262,144 | 15.2 GiB | 49 GiB | - | 0.03 s | 0.0 s |
-| llama.cpp, tuned, draft head | 0.0000 / 0.0011 | 100.0% / 99.2% | 210,176 | 15.7 GiB | 3 GiB + 50 GiB file cache | 71% | 0.11 s | 0.4 s |
-| reveries, draft head | 0.0017 / 0.0020 | 99.1% / 99.0% | 262,144 | 15.3 GiB | 50 GiB | 66% | 0.11 s | 0.0 s |
+| llama.cpp, default settings | the reference |  | 4,096 | 14.9 GiB | 1 GiB + 49 GiB file cache | - | 0.05 s | 0.1 s |
+| llama.cpp, tuned | 0.0000 / 0.0011 | 100.0% / 99.2% | 210,176 | 15.5 GiB | 4 GiB + 49 GiB file cache | - | 0.05 s | 0.2 s |
+| reveries | 0.0017 / 0.0020 | 99.1% / 99.0% | 262,144 | 15.3 GiB | 49 GiB | - | 0.02 s | 0.0 s |
+| reveries, FITQ | 0.0036 / 0.0037 | 98.4% / 98.4% | 262,144 | 15.4 GiB | 49 GiB | - | 0.02 s | 0.0 s |
+| llama.cpp, tuned, draft head | 0.0000 / 0.0011 | 100.0% / 99.2% | 210,176 | 15.7 GiB | 3 GiB + 49 GiB file cache | 71% | 0.23 s | 0.5 s |
+| reveries, draft head | 0.0017 / 0.0020 | 99.1% / 99.0% | 262,144 | 15.4 GiB | 50 GiB | 66% | 0.09 s | 0.0 s |
+| reveries, FITQ, draft head | 0.0036 / 0.0037 | 98.4% / 98.4% | 262,144 | 15.5 GiB | 50 GiB | 63% | 0.08 s | 0.0 s |
 
 - **Model file:** [`NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf`](https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF) from ggml-org, unmodified: revision `f3fb9c7`, 53,382,640,032 bytes, SHA-256 `ddd9c24d20d8d7b0d7c0a0f20a57f547eb09296ad45817645e0c3a2baa1d6347`. Its experts are MXFP4, the other weights Q8_0. The draft head is the MTP file of the same repository.
 - **Tuned llama.cpp:** `--ctx-size 210000 --moe-cache-fit --ubatch-size 4096 --batch-size 4096`, the best of 13 settings that we tried with room for the longest chat. With the draft head: `--ctx-size 210000 --moe-cache-fit --spec-draft-n-max 1`.
+- **FITQ:** a second file with the weights that every token needs, 5 bits on average instead of 8, made with `llama-fitq` from our own texts.
 - **Accuracy:** measured with 2,048 tokens at a time as in prompts, and with 2 as in writing. If llama.cpp reads 2 instead of 2,048 tokens at a time, it differs from itself by 0.0017, with 98.9% same best words.
 - **Longest pause:** between two pieces of one answer. The GPU driver stops all work for a moment when Linux moves memory that the GPU uses. `ram-lock` prevents that if `vm.compact_unevictable_allowed` is 0, as on our PC. With 1, the default on most systems, the engine warns you at the start.
 
