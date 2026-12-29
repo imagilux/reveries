@@ -39,6 +39,7 @@ static constexpr int64_t GiB = 1024ll*MiB;
 
 #define IO_INF(fmt, ...) LOG_INF("io-engine: " fmt "\n", __VA_ARGS__)
 #define IO_WRN(fmt, ...) LOG_WRN("io-engine: " fmt "\n", __VA_ARGS__)
+#define IO_ERR(fmt, ...) LOG_ERR("io-engine: " fmt "\n", __VA_ARGS__)
 
 
 static std::string size_str(int64_t bytes) {
@@ -364,7 +365,7 @@ static const io_option io_options[] = {
     {
         "replay", "auto|on|off",
         "record the kernels of a graph once and give them to the GPU as one buffer of commands (RDNA4), instead of one packet per kernel: a launch then costs about 0.3 us, not 2. "
-        "The numbers stay the same. auto: on where the GPU can do it",
+        "The numbers stay the same. It needs Resizable BAR (BIOS setup): without it the engine says so and stops. auto: on where the GPU can do it",
         [](common_params_io_engine & io, const std::string & v) { return parse_switch(io.replay, v); },
         [](const common_params_io_engine & io) { return std::string(switch_str(io.replay)); },
     },
@@ -2584,14 +2585,60 @@ static std::string io_check_fitq(const std::string & path_model, const std::stri
     return "";
 }
 
-void common_io_engine_plan(common_params & params) {
+std::vector<std::string> common_io_engine_rebar(const common_params_io_engine & io, const std::vector<std::string> & gpus) {
+    if (!io.reveries || io.replay == COMMON_IO_OFF || gpus.empty()) {
+        return {};
+    }
+    const std::string line(72, '*');
+    std::vector<std::string> res = {
+        line,
+        "WARNING: reveries does not work on this PC. It stops here.",
+        "",
+        "Resizable BAR is off: the CPU cannot write to the memory of",
+    };
+    for (const auto & gpu : gpus) {
+        res.push_back("  " + gpu);
+    }
+    const std::vector<std::string> help = {
+        "",
+        "To switch it on, open the BIOS setup of the PC:",
+        "  Above 4G Decoding: enabled",
+        "  Resizable BAR (also Re-Size BAR, Smart Access Memory): enabled",
+        "  CSM: disabled (your system must be installed for UEFI)",
+        "Under WSL it is always off: use Linux without Windows.",
+        "",
+        "Without Resizable BAR, these work:",
+        "  --io-engine genesis               plain llama.cpp",
+        "  --io-engine reveries,replay=off   slower, HIP launches the kernels",
+        line,
+    };
+    res.insert(res.end(), help.begin(), help.end());
+    return res;
+}
+
+// GPUs that replay graphs, but the CPU cannot write to them
+static std::vector<std::string> io_no_rebar(const std::vector<ggml_backend_dev_t> & devs) {
+    std::vector<std::string> res;
+    for (ggml_backend_dev_t dev : devs) {
+        const auto has = [&](const char * name) {
+            auto * get = (bool (*)(ggml_backend_dev_t)) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), name);
+            return get != nullptr && get(dev);
+        };
+        if (has("ggml_backend_dev_replay") && !has("ggml_backend_dev_rebar")) {
+            res.push_back(string_format("%s (%s)", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev)));
+        }
+    }
+    return res;
+}
+
+bool common_io_engine_plan(common_params & params) {
     auto & io = params.io_engine;
     for (const auto & text : io.warnings) {
         IO_WRN("%s", text.c_str());
     }
     io.warnings.clear();
     if (!io.reveries || io.planned) {
-        return;
+        return true;
     }
     const int64_t t0 = ggml_time_us();
 
@@ -2599,7 +2646,7 @@ void common_io_engine_plan(common_params & params) {
     if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
         IO_WRN("%s", "reveries does not work with --split-mode tensor, genesis is used");
         io = {};
-        return;
+        return true;
     }
 
     if (params.no_host) {
@@ -2645,7 +2692,7 @@ void common_io_engine_plan(common_params & params) {
     common_io_need need;
     if (!meter.measure(IO_FIRST, need)) {
         if (io.fixed_file.empty()) {
-            return; // loading the model gives the error message
+            return true; // loading the model gives the error message
         }
         const std::string path = io.fixed_file;
         io.fixed_file.clear();
@@ -2656,15 +2703,22 @@ void common_io_engine_plan(common_params & params) {
             // not because of the file
             io.fixed_file = path;
             params.model.shards.push_back(path);
-            return;
+            return true;
         }
         IO_WRN("fixed-weights: %s is not used, the model cannot be loaded with it", path.c_str());
     }
     if (io_skip_gpus(meter, params)) {
         meter.reset();
         if (!meter.measure(IO_FIRST, need)) {
-            return;
+            return true;
         }
+    }
+    const std::vector<std::string> stop = common_io_engine_rebar(io, io_no_rebar(meter.devs));
+    for (const auto & text : stop) {
+        IO_ERR("%s", text.c_str());
+    }
+    if (!stop.empty()) {
+        return false;
     }
     if (ggml_backend_dev_t other = io.fixed_file.empty() ? nullptr : io_no_fitq(meter.devs)) {
         IO_WRN("fixed-weights: %s is not used, %s has no kernels for it", io.fixed_file.c_str(), ggml_backend_dev_name(other));
@@ -2673,7 +2727,7 @@ void common_io_engine_plan(common_params & params) {
         params.model.shards.pop_back();
         meter.reset();
         if (!meter.measure(IO_FIRST, need)) {
-            return;
+            return true;
         }
     }
     const common_params given = params;
@@ -2701,6 +2755,7 @@ void common_io_engine_plan(common_params & params) {
         io.second_gpu = COMMON_IO_OFF;
     }
     LOG_TRC("io-engine: the plan took %.1f s, %d contexts were measured\n", (ggml_time_us() - t0)/1e6, meter.n_measured);
+    return true;
 }
 
 bool common_io_engine_retry_model(common_params & params) {

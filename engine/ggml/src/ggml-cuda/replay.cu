@@ -820,6 +820,12 @@ bool ggml_cuda_replay_supported(int device) {
         hipDeviceGetAttribute(&atomics, hipDeviceAttributeHostNativeAtomicSupported, ggml_cuda_info().devices[device].physical_device) == hipSuccess && atomics != 0;
 }
 
+bool ggml_cuda_replay_rebar(int device) {
+    // off without Resizable BAR and under WSL
+    int on = 0;
+    return hipDeviceGetAttribute(&on, hipDeviceAttributeIsLargeBar, ggml_cuda_info().devices[device].physical_device) == hipSuccess && on != 0;
+}
+
 void ggml_cuda_replay_forget(ggml_cuda_graph_instance & instance) {
     instance.commands  = nullptr;
     instance.n_kernels = 0;
@@ -1217,6 +1223,10 @@ void ggml_cuda_replay_event_free(cudaEvent_t event) {
 #else
 
 bool ggml_cuda_replay_supported(int) {
+    return false;
+}
+
+bool ggml_cuda_replay_rebar(int) {
     return false;
 }
 

@@ -29,7 +29,7 @@ Example: Mistral 5 Nano (53 GB) on an RX 9070 XT (16 GB) writes 74 tokens per se
 - **Large models on small GPUs:** the weights that every token needs can get 8, 6 or 5 bits while the model loads (`fixed-weights`). It's off by default, because the answers change a little.
 - **Half-bit steps for weights ([FITQ](https://github.com/Morrowmake/fitq)):** `llama-fitq` measures which weights a model is sensitive to and gives each matrix 0.5 to 6 bits. It writes a small second file, the model stays as it is. `fixed-weights=FILE` loads both. It's off by default, because the answers change a little.
 - **Kernels tuned for RDNA4:** decode, prompts, fused steps, and attention over a KV cache in 16, 8, 5 or 4 bits (`gemv`, `gemm`, `fuse`). The attention adds up in 32 bits (in prompts only if query heads share keys, as in most new models). llama.cpp uses 16 on these GPUs, which loses many small weights in long chats. `gemm` also computes long prompts with BF16 and F16 weights. With BF16, AMD's matrix library [gives wrong numbers at times](https://github.com/ROCm/rocm-libraries/issues/18474) on these GPUs.
-- **Recorded launches on RDNA4:** the GPU gets the kernels of a whole graph as one buffer of commands, instead of one by one, and copies experts without going through HIP (`replay`, needs PCIe atomics).
+- **Recorded launches on RDNA4:** the GPU gets the kernels of a whole graph as one buffer of commands, instead of one by one, and copies experts without going through HIP (`replay`, needs PCIe atomics and Resizable BAR).
 - **A short list of candidates:** words that top-k or min-p would drop anyway never reach the sampler, so the next pass starts earlier (`short-list`).
 - **Vulkan, too:** weight streaming with copies ahead also works in a Vulkan build (`-DGGML_VULKAN=ON`). There, Mistral 5 Nano writes 38 tokens per second instead of 26 with plain llama.cpp. While writing, copies ahead need a model like this one, which selects its experts before the attention. KV paging and the tuned kernels need ROCm.
 
@@ -86,7 +86,7 @@ python3 bench/bench.py /path/to/models model.gguf --draft draft-head.gguf
 
 ## Build the image
 
-You need Linux, Docker Compose, an AMD GPU, and about 35 GB of disk space, mostly for the ROCm base image.
+You need Linux, Docker Compose, an AMD GPU, and about 35 GB of disk space, mostly for the ROCm base image. With an RDNA4 GPU, Resizable BAR must be on in the BIOS setup. If it's off, the engine tells you so and stops.
 
 ```bash
 git clone https://github.com/imagilux/reveries.git

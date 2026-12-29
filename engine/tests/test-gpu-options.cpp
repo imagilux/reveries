@@ -1195,10 +1195,16 @@ int main(int argc, char ** argv) {
         ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
         auto * has_kernels = (has_kernels_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_gemv");
         auto * count       = (count_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_tuned_count");
+        const auto has     = [&](const char * name) {
+            auto * get = (has_kernels_t) ggml_backend_reg_get_proc_address(reg, name);
+            return get != nullptr && get(dev);
+        };
+        const bool has_replay = has("ggml_backend_dev_replay") && has("ggml_backend_dev_rebar");
         if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU || !has_kernels || !count) {
             continue;
         }
-        printf("testing %s (%s)%s\n", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev), has_kernels(dev) ? "" : ", no gemv and gemm");
+        printf("testing %s (%s)%s%s\n", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev), has_kernels(dev) ? "" : ", no gemv and gemm",
+            has("ggml_backend_dev_replay") && !has_replay ? ", no Resizable BAR and so no replay" : "");
         n_dev++;
         if (argc > 1 && strcmp(argv[1], "bench") == 0) {
             std::vector<std::string> params;
@@ -1227,9 +1233,8 @@ int main(int argc, char ** argv) {
             continue;
         }
         if (argc > 1 && strcmp(argv[1], "replay") == 0) {
-            auto * has_replay = (has_kernels_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_replay");
-            test_replay(dev, count, has_replay != nullptr && has_replay(dev));
-            test_copies(dev, other_gpu(dev), count, has_replay != nullptr && has_replay(dev));
+            test_replay(dev, count, has_replay);
+            test_copies(dev, other_gpu(dev), count, has_replay);
             test_order(dev);
             continue;
         }
@@ -1243,9 +1248,8 @@ int main(int argc, char ** argv) {
         }
         test_options(dev, count, has_kernels(dev), part - 1, n_part);
         if (part == 1) {
-            auto * has_replay = (has_kernels_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_replay");
-            test_replay(dev, count, has_replay != nullptr && has_replay(dev));
-            test_copies(dev, other_gpu(dev), count, has_replay != nullptr && has_replay(dev));
+            test_replay(dev, count, has_replay);
+            test_copies(dev, other_gpu(dev), count, has_replay);
             test_order(dev);
             test_gaps(dev);
         }

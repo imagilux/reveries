@@ -11,6 +11,9 @@ struct ggml_cuda_graph_instance;
 // can this GPU do it?
 bool ggml_cuda_replay_supported(int device);
 
+// can the CPU write to the GPU's memory? replay needs that
+bool ggml_cuda_replay_rebar(int device);
+
 // copies in GPU memory: as a kernel if graphs are replayed, and
 // on AMD if there are gaps between the rows
 void ggml_cuda_replay_copy(ggml_backend_cuda_context & ctx, void * dst, const void * src, size_t size);

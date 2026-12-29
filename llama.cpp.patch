@@ -100,18 +100,20 @@ index 21c0924..49d7527 100644
      bool in_example(enum llama_example ex);
      bool is_exclude(enum llama_example ex);
 diff --git a/common/common.cpp b/common/common.cpp
-index a218874..47304e6 100644
+index a218874..c3ef2d4 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
-@@ -1736,6 +1736,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
+@@ -1736,6 +1736,9 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
  
  common_init_result::common_init_result(common_params & params, bool model_only) :
      pimpl(new impl{}) {
-+    common_io_engine_plan(params);
++    if (!common_io_engine_plan(params)) {
++        return;
++    }
      common_moe_cache_fit(params);
  
      auto mparams = common_model_params_to_llama(params);
-@@ -1744,6 +1745,12 @@ common_init_result::common_init_result(common_params & params, bool model_only)
+@@ -1744,6 +1747,12 @@ common_init_result::common_init_result(common_params & params, bool model_only)
      common_fit_apply(params, mparams, cparams);
  
      llama_model * model = common_model_load(params.model.get_paths(), mparams);
@@ -124,7 +126,7 @@ index a218874..47304e6 100644
      if (model == NULL) {
          return;
      }
-@@ -1853,10 +1860,15 @@ common_init_result::common_init_result(common_params & params, bool model_only)
+@@ -1853,10 +1862,15 @@ common_init_result::common_init_result(common_params & params, bool model_only)
      }
  
      llama_context * lctx = llama_init_from_model(model, cparams);
@@ -140,7 +142,7 @@ index a218874..47304e6 100644
  
      pimpl->context.reset(lctx);
  
-@@ -2015,6 +2027,7 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
+@@ -2015,6 +2029,7 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
          // reset samplers to reset RNG state after warmup to the seeded state
          res->reset_samplers();
      }
@@ -148,7 +150,7 @@ index a218874..47304e6 100644
  
      return res;
  }
-@@ -2186,6 +2199,9 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
+@@ -2186,6 +2201,9 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
      mparams.progress_callback           = params.load_progress_callback;
      mparams.progress_callback_user_data = params.load_progress_callback_user_data;
      mparams.no_alloc                    = params.no_alloc;
@@ -158,7 +160,7 @@ index a218874..47304e6 100644
      mparams.load_mtp                    = params.load_mtp || std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
  
      return mparams;
-@@ -2243,6 +2259,8 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+@@ -2243,6 +2261,8 @@ struct llama_context_params common_context_params_to_llama(const common_params &
      cparams.moe_cache_size      = params.moe_cache_size;
      cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
  
@@ -1756,7 +1758,7 @@ index 5756178..e4edfb2 100644
  // try and fuse nodes starting at node i and return the number of nodes to skip
  int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index dae89f5..960e2d1 100644
+index dae89f5..bdf0ffa 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -28,6 +28,7 @@
@@ -1936,7 +1938,7 @@ index dae89f5..960e2d1 100644
      cudaError_t err = cudaHostUnregister(buffer);
      if (err != cudaSuccess) {
          // clear the error
-@@ -3533,9 +3588,25 @@ static void ggml_backend_cuda_device_get_props(ggml_backend_dev_t dev, ggml_back
+@@ -3533,9 +3588,26 @@ static void ggml_backend_cuda_device_get_props(ggml_backend_dev_t dev, ggml_back
  }
  
  static ggml_backend_t ggml_backend_cuda_device_init_backend(ggml_backend_dev_t dev, const char * params) {
@@ -1954,8 +1956,9 @@ index dae89f5..960e2d1 100644
 +                             GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx->device].cc);
 +        cuda_ctx->fuse     = cuda_ctx->reveries && strstr(params, ",fuse") != nullptr;
 +        cuda_ctx->low      = cuda_ctx->reveries && strstr(params, ",low")  != nullptr;
-+        cuda_ctx->replay_on = cuda_ctx->reveries && strstr(params, ",replay") != nullptr && ggml_cuda_replay_supported(ctx->device);
-+        cuda_ctx->copy_on   = params != nullptr && strcmp(params, "copy,replay") == 0 && ggml_cuda_replay_supported(ctx->device);
++        const bool replay   = ggml_cuda_replay_supported(ctx->device) && ggml_cuda_replay_rebar(ctx->device);
++        cuda_ctx->replay_on = cuda_ctx->reveries && strstr(params, ",replay") != nullptr && replay;
++        cuda_ctx->copy_on   = params != nullptr && strcmp(params, "copy,replay") == 0 && replay;
 +        if (const char * rows = cuda_ctx->gemv ? strstr(params, ",gemv-rows=") : nullptr) {
 +            cuda_ctx->tuned.gemv_rows = atoi(rows + strlen(",gemv-rows="));
 +        }
@@ -1964,7 +1967,7 @@ index dae89f5..960e2d1 100644
  }
  
  static ggml_backend_buffer_type_t ggml_backend_cuda_device_get_buffer_type(ggml_backend_dev_t dev) {
-@@ -3700,7 +3771,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -3700,7 +3772,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                      case GGML_TYPE_BF16:
                          return true;
                      default:
@@ -1973,7 +1976,7 @@ index dae89f5..960e2d1 100644
                  }
              }
          case GGML_OP_OUT_PROD:
-@@ -4091,7 +4162,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -4091,7 +4163,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
          case GGML_OP_TOP_K_MASK:
              return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;
          case GGML_OP_CUSTOM:
@@ -1982,7 +1985,7 @@ index dae89f5..960e2d1 100644
          case GGML_OP_SLEEP:
  #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
              return false;
-@@ -4153,12 +4224,16 @@ static ggml_backend_event_t ggml_backend_cuda_device_event_new(ggml_backend_dev_
+@@ -4153,12 +4225,16 @@ static ggml_backend_event_t ggml_backend_cuda_device_event_new(ggml_backend_dev_
  static void ggml_backend_cuda_device_event_free(ggml_backend_dev_t dev, ggml_backend_event_t event) {
      GGML_UNUSED(dev);
  
@@ -1999,7 +2002,7 @@ index dae89f5..960e2d1 100644
      CUDA_CHECK(cudaEventSynchronize((cudaEvent_t)event->context));
  }
  
-@@ -4268,8 +4343,65 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
+@@ -4268,8 +4344,73 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
      GGML_UNUSED(reg);
  }
  
@@ -2014,6 +2017,11 @@ index dae89f5..960e2d1 100644
 +// true if the GPU can launch a graph as one buffer of commands
 +static bool ggml_backend_cuda_dev_replay(ggml_backend_dev_t dev) {
 +    return ggml_cuda_replay_supported(((ggml_backend_cuda_device_context *) dev->context)->device);
++}
++
++// true if the CPU can write to the GPU's memory
++static bool ggml_backend_cuda_dev_rebar(ggml_backend_dev_t dev) {
++    return ggml_cuda_replay_rebar(((ggml_backend_cuda_device_context *) dev->context)->device);
 +}
 +
 +// how often gemv, gemm, fuse, replay or gemv's padding was used
@@ -2058,6 +2066,9 @@ index dae89f5..960e2d1 100644
 +    }
 +    if (strcmp(name, "ggml_backend_dev_replay") == 0) {
 +        return (void *)ggml_backend_cuda_dev_replay;
++    }
++    if (strcmp(name, "ggml_backend_dev_rebar") == 0) {
++        return (void *)ggml_backend_cuda_dev_rebar;
 +    }
 +    if (strcmp(name, "ggml_backend_tuned_count") == 0) {
 +        return (void *)ggml_backend_cuda_tuned_count;

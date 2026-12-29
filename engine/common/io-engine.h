@@ -112,7 +112,12 @@ std::string common_io_engine_help();
 llama_io_engine_params common_io_engine_to_llama(const common_params_io_engine & io);
 
 
-void common_io_engine_plan(common_params & params);
+// false: it cannot run on this PC, the user knows why
+bool common_io_engine_plan(common_params & params);
+
+// what to tell if the CPU cannot write to the memory of these
+// GPUs, as replay needs it. empty: the engine can go on
+std::vector<std::string> common_io_engine_rebar(const common_params_io_engine & io, const std::vector<std::string> & gpus);
 
 // asks for less memory, false if nothing is left to lower
 bool common_io_engine_retry_model  (common_params & params);

@@ -315,6 +315,27 @@ static void test_link() {
     }
 }
 
+// without Resizable BAR the engine says so and stops
+static void test_rebar() {
+    const std::vector<std::string> gpus = { "ROCm0 (a card)", "ROCm1 (another card)" };
+    const std::pair<const char *, bool> cases[] = {
+        { "reveries",            true  },
+        { "reveries,replay=on",  true  },
+        { "reveries,replay=off", false },
+        { "genesis",             false },
+    };
+    for (const auto & [value, stops] : cases) {
+        const common_params_io_engine io = common_io_engine_parse(value);
+        CHECK(common_io_engine_rebar(io, {}).empty(), "%s stops with Resizable BAR", value);
+        const std::vector<std::string> text = common_io_engine_rebar(io, gpus);
+        CHECK(text.empty() == !stops, "%s: %s", value, join(text).c_str());
+        for (const std::string & what : { gpus[0], gpus[1], std::string("WARNING"), std::string("does not work"), std::string("stops"),
+                std::string("Resizable BAR is off"), std::string("Above 4G Decoding"), std::string("genesis"), std::string("replay=off") }) {
+            CHECK(!stops || mentions(text, what), "%s does not mention: %s", value, what.c_str());
+        }
+    }
+}
+
 // a model and what it takes
 struct fake_model {
     const char * name;
@@ -1245,6 +1266,7 @@ int main() {
     test_short_list();
     test_second_gpu();
     test_link();
+    test_rebar();
     test_known();
     test_fixed_weights();
     test_pseudo_moe();
